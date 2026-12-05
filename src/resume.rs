@@ -137,6 +137,29 @@ pub(crate) fn restore_with_progress(
     mut load: impl FnMut(usize, &Block) -> io::Result<Vec<u8>>,
     mut report: impl FnMut(usize),
 ) -> io::Result<()> {
+    let mut decoder = zstd::bulk::Decompressor::new()?;
+    decoder.window_log_max(MAX_WINDOW_LOG)?;
+    restore_streaming(
+        destination_path,
+        manifest,
+        manifest_sha256,
+        |id, block| {
+            let decoded = decode_block(load(id, block)?, id, block, &mut decoder)?;
+            Ok(Box::new(io::Cursor::new(decoded)))
+        },
+        |done, _| report(done),
+        |_| {},
+    )
+}
+
+pub(crate) fn restore_streaming(
+    destination_path: &Path,
+    manifest: &Manifest,
+    manifest_sha256: String,
+    mut load: impl FnMut(usize, &Block) -> io::Result<Box<dyn Read>>,
+    mut report: impl FnMut(usize, usize),
+    mut written: impl FnMut(u64),
+) -> io::Result<()> {
     manifest.validate()?;
     let destination = Destination::resolve(destination_path)?;
     let parent = destination.parent.path().canonicalize()?;
@@ -182,6 +205,13 @@ pub(crate) fn restore_with_progress(
                 && progress.metadata()?.len()
                     == manifest.blocks.len() as u64 * JOURNAL_RECORD as u64
             {
+                written(
+                    manifest
+                        .blocks
+                        .last()
+                        .map_or(0, |block| block.offset + block.length),
+                );
+                report(manifest.blocks.len(), manifest.blocks.len());
                 return Ok(());
             }
             return Err(error);
@@ -214,39 +244,63 @@ pub(crate) fn restore_with_progress(
             break;
         }
     }
-    report(first_bad);
+    written(manifest.blocks.get(first_bad).map_or_else(
+        || {
+            manifest
+                .blocks
+                .last()
+                .map_or(0, |block| block.offset + block.length)
+        },
+        |block| block.offset,
+    ));
+    report(first_bad, manifest.blocks.len());
     let position = first_bad as u64 * JOURNAL_RECORD as u64;
     progress.set_len(position)?;
     progress.seek(SeekFrom::Start(position))?;
     progress.sync_all()?;
 
-    let mut decoder = zstd::bulk::Decompressor::new()?;
-    decoder.window_log_max(MAX_WINDOW_LOG)?;
     // The first file intersecting the replay point can be located by its end offset.
     let mut cursor = manifest.blocks.get(first_bad).map_or(0, |block| {
         manifest
             .files
             .partition_point(|file| file.offset + file.length <= block.offset)
     });
+    let mut buffer = [0; 64 * 1024];
     for (id, block) in manifest.blocks.iter().enumerate().skip(first_bad) {
-        let decoded = decode_block(load(id, block)?, id, block, &mut decoder)?;
+        let mut decoded = load(id, block)?;
+        let mut hash = Sha256::new();
+        let mut logical_offset = block.offset;
         visit_ranges(
             &manifest.files,
             block,
             &mut cursor,
-            |file, file_offset, start, length| {
+            |file, file_offset, _, mut length| {
                 let path = work.path().join(&file.path);
                 let _parents =
                     DirectoryChain::open(path.parent().ok_or_else(|| invalid("Parent absent"))?)?;
                 let mut output = open_writable(&path, false)?;
                 output.seek(SeekFrom::Start(file_offset))?;
-                output.write_all(&decoded[start..start + length])?;
+                while length > 0 {
+                    let size = length.min(buffer.len());
+                    let bytes = &mut buffer[..size];
+                    decoded.read_exact(bytes)?;
+                    output.write_all(bytes)?;
+                    hash.update(bytes);
+                    logical_offset += size as u64;
+                    written(logical_offset);
+                    length -= size;
+                }
                 output.sync_all()
             },
         )?;
-        progress.write_all(&Sha256::digest(decoded))?;
+        if decoded.read(&mut [0])? != 0 || logical_offset != block.offset + block.length {
+            return Err(invalid(format!(
+                "Longueur décodée invalide pour le bloc {id}"
+            )));
+        }
+        progress.write_all(&hash.finalize())?;
         progress.sync_all()?;
-        report(id + 1);
+        report(id + 1, manifest.blocks.len());
     }
     drop(work);
     windows::publish(&payload, &parent, &destination.name)

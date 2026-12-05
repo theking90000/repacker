@@ -15,7 +15,7 @@ use aws_credential_types::provider::ProvideCredentials;
 use eframe::egui;
 use network_repacker::{
     DEFAULT_BLOCK_SIZE,
-    transport::{S3Upload, restore_https_with_progress, verify_public_access},
+    transport::{S3Upload, restore_https_with_write_progress, verify_public_access},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -62,6 +62,9 @@ impl Default for Settings {
 
 enum Event {
     Status(String),
+    Indexing(usize, u64),
+    RestoreWritten(u64),
+    Progress(String, usize, usize),
     Exported {
         key: String,
         url: String,
@@ -77,6 +80,9 @@ struct App {
     settings: Settings,
     receiver: Option<Receiver<Event>>,
     message: String,
+    progress: Option<(usize, usize)>,
+    indexed: Option<(usize, u64)>,
+    restore_written: Option<u64>,
     link: Option<(String, bool)>,
 }
 
@@ -92,6 +98,9 @@ impl App {
             settings,
             receiver: None,
             message: String::new(),
+            progress: None,
+            indexed: None,
+            restore_written: None,
             link: None,
         }
     }
@@ -103,6 +112,9 @@ impl App {
         let (sender, receiver) = mpsc::channel();
         self.receiver = Some(receiver);
         self.link = None;
+        self.progress = None;
+        self.indexed = None;
+        self.restore_written = None;
         self.message = if export {
             "Préparation de l’export…"
         } else {
@@ -120,11 +132,21 @@ impl App {
                 if export {
                     export_folder(&root, &settings, &sender, &ctx)
                 } else {
-                    restore_https_with_progress(
+                    let written = std::cell::Cell::new(0);
+                    let mut last_update = std::time::Instant::now();
+                    restore_https_with_write_progress(
                         settings.manifest_url.trim(),
                         Path::new(settings.destination.trim()),
-                        |done| {
-                            report(Event::Status(format!("{done} blocs validés sur disque")));
+                        |done, total| {
+                            report(Event::RestoreWritten(written.get()));
+                            report(Event::Progress("Restauration".into(), done, total));
+                        },
+                        |bytes| {
+                            written.set(bytes);
+                            if last_update.elapsed() >= std::time::Duration::from_millis(250) {
+                                report(Event::RestoreWritten(bytes));
+                                last_update = std::time::Instant::now();
+                            }
                         },
                     )?;
                     Ok(Event::Restored)
@@ -141,6 +163,12 @@ impl App {
         loop {
             match receiver.try_recv() {
                 Ok(Event::Status(message)) => self.message = message,
+                Ok(Event::Indexing(files, bytes)) => self.indexed = Some((files, bytes)),
+                Ok(Event::RestoreWritten(bytes)) => self.restore_written = Some(bytes),
+                Ok(Event::Progress(message, done, total)) => {
+                    self.message = message;
+                    self.progress = Some((done, total));
+                }
                 Ok(Event::Exported {
                     key,
                     url,
@@ -246,6 +274,30 @@ impl eframe::App for App {
                     ui.label(&self.message);
                 } else if self.page == Page::Transfers {
                     ui.label("Aucun transfert en cours.");
+                }
+                if self.receiver.is_some() {
+                    if let Some((files, bytes)) = self.indexed {
+                        let size = if bytes >= 1_000_000_000 {
+                            format!("{:.2} GB", bytes as f64 / 1e9)
+                        } else {
+                            format!("{:.2} MB", bytes as f64 / 1e6)
+                        };
+                        ui.label(format!("{files} fichiers recensés · {size}"));
+                    }
+                    if let Some(bytes) = self.restore_written {
+                        ui.label(format!("{:.2} MB logiques écrits", bytes as f64 / 1e6));
+                    }
+                    if let Some((done, total)) = self.progress {
+                        let fraction = if total == 0 {
+                            1.0
+                        } else {
+                            done as f32 / total as f32
+                        };
+                        ui.add(
+                            egui::ProgressBar::new(fraction)
+                                .text(format!("{done}/{total} blocs · {:.1} %", fraction * 100.0)),
+                        );
+                    }
                 }
                 if let Some((url, verified)) = &self.link {
                     let label = if *verified {
@@ -363,12 +415,41 @@ fn export_folder(
         let _ = sender.send(Event::Status(message));
         ctx.request_repaint();
     };
-    let key = upload.upload_resumable_with_progress(
+    status("Indexation du dossier avant l’envoi…".into());
+    let mut started = None;
+    let key = upload.upload_resumable_with_transfer_progress(
         Path::new(source),
         prefix,
         DEFAULT_BLOCK_SIZE,
         &session,
-        |done| status(format!("{done} blocs confirmés sur S3")),
+        |files, bytes| {
+            let _ = sender.send(Event::Indexing(files, bytes));
+            ctx.request_repaint();
+        },
+        |done, total, bytes| {
+            if done == 0 {
+                let _ = sender.send(Event::Progress(
+                    "Préparation des blocs…".into(),
+                    done,
+                    total,
+                ));
+                ctx.request_repaint();
+                return;
+            }
+            let (start, baseline) =
+                started.get_or_insert_with(|| (std::time::Instant::now(), bytes));
+            let seconds = start.elapsed().as_secs_f64();
+            let rate = if seconds >= 1.0 && bytes > *baseline {
+                format!(
+                    " · {:.1} Mo/s en moyenne",
+                    (bytes - *baseline) as f64 / seconds / 1e6
+                )
+            } else {
+                String::new()
+            };
+            let _ = sender.send(Event::Progress(format!("Envoi vers S3{rate}"), done, total));
+            ctx.request_repaint();
+        },
     )?;
     let url = format!("{public}/{key}");
     status("Vérification du lien public…".into());
