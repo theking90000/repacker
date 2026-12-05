@@ -17,6 +17,17 @@ NetworkRepacker is a small Windows desktop app that makes it easy to distribute 
 
 Both transfers can be interrupted and resumed later.
 
+## Extractor
+
+Under **Create an extractor**, paste an export link to get a single standalone `.exe`. When it is opened, it asks where to extract, then downloads and rebuilds the folder. Nothing to install, and no configuration or keys are included.
+
+<p>
+  <img src="docs/screenshots/extractor-dialog.png" alt="Extractor asking where to extract" width="476">
+</p>
+<p>
+  <img src="docs/screenshots/extractor-progress.png" alt="Extraction in progress" width="656">
+</p>
+
 ## Building from source
 
 Requirements: stable Rust and the MSVC C++ build tools with the Windows SDK.
