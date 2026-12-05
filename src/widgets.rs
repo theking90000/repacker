@@ -29,7 +29,7 @@ pub fn page_header(ui: &mut Ui, title: &str, subtitle: &str) {
 pub fn card_frame(p: &Palette) -> Frame {
     Frame::new()
         .fill(p.card)
-        .stroke(Stroke::new(1.0, p.stroke))
+        .stroke(Stroke::new(1.0_f32, p.stroke))
         .corner_radius(CornerRadius::same(size::RADIUS_CARD))
         .inner_margin(Margin::same(size::L as i8))
 }
@@ -168,14 +168,14 @@ pub fn button(ui: &mut Ui, kind: Kind, glyph: Option<char>, text: &str) -> Respo
             rect,
             CornerRadius::same(size::RADIUS_CONTROL),
             fill,
-            Stroke::new(1.0, stroke),
+            Stroke::new(1.0_f32, stroke),
             StrokeKind::Inside,
         );
         if kind == Kind::Standard && !p.dark {
             painter.hline(
                 rect.x_range().shrink(3.0),
                 rect.bottom() - 0.5,
-                Stroke::new(1.0, p.stroke_strong),
+                Stroke::new(1.0_f32, p.stroke_strong),
             );
         }
         let mut x = rect.left() + pad;
@@ -325,7 +325,7 @@ pub fn info_bar(ui: &mut Ui, severity: Severity, title: &str, body: &str) {
     let (color, soft, glyph) = severity.colors(p);
     Frame::new()
         .fill(soft)
-        .stroke(Stroke::new(1.0, p.stroke))
+        .stroke(Stroke::new(1.0_f32, p.stroke))
         .corner_radius(CornerRadius::same(size::RADIUS_CONTROL))
         .inner_margin(Margin::symmetric(14, 10))
         .show(ui, |ui| {
@@ -431,7 +431,7 @@ pub fn stat_tile(ui: &mut Ui, glyph: char, label: &str, value: &str, detail: &st
     let p = palette(ui.ctx());
     Frame::new()
         .fill(p.card)
-        .stroke(Stroke::new(1.0, p.stroke))
+        .stroke(Stroke::new(1.0_f32, p.stroke))
         .corner_radius(CornerRadius::same(size::RADIUS_CARD))
         .inner_margin(Margin::symmetric(14, 12))
         .show(ui, |ui| {
@@ -463,7 +463,7 @@ pub fn sparkline(ui: &mut Ui, samples: &[f32], capacity: usize, height: f32, col
         painter.hline(
             rect.x_range(),
             y,
-            Stroke::new(1.0, mix(p.stroke, p.card, 0.4)),
+            Stroke::new(1.0_f32, mix(p.stroke, p.card, 0.4)),
         );
     }
     if samples.len() < 2 {
@@ -493,9 +493,9 @@ pub fn sparkline(ui: &mut Ui, samples: &[f32], capacity: usize, height: f32, col
     }
     painter.add(Shape::mesh(mesh));
     let last = *points.last().unwrap();
-    painter.add(Shape::line(points, Stroke::new(2.0, color)));
+    painter.add(Shape::line(points, Stroke::new(2.0_f32, color)));
     painter.circle_filled(last, 3.5, color);
-    painter.circle_stroke(last, 3.5, Stroke::new(1.5, p.card));
+    painter.circle_stroke(last, 3.5, Stroke::new(1.5_f32, p.card));
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -535,10 +535,10 @@ pub fn stepper(ui: &mut Ui, labels: &[&str], current: usize, state: StepState) {
     for i in 0..n.saturating_sub(1) {
         let a = center(i) + vec2(radius + 4.0, 0.0);
         let b = center(i + 1) - vec2(radius + 4.0, 0.0);
-        painter.line_segment([a, b], Stroke::new(2.0, p.track));
+        painter.line_segment([a, b], Stroke::new(2.0_f32, p.track));
         let t = ease_out((progress - i as f32 - 0.5).clamp(0.0, 1.0));
         if t > 0.0 {
-            painter.line_segment([a, a + (b - a) * t], Stroke::new(2.0, p.accent));
+            painter.line_segment([a, a + (b - a) * t], Stroke::new(2.0_f32, p.accent));
         }
     }
     let time = ui.input(|i| i.time) as f32;
@@ -579,7 +579,7 @@ pub fn stepper(ui: &mut Ui, labels: &[&str], current: usize, state: StepState) {
                 p.accent.gamma_multiply(0.18 * (1.0 - pulse) + 0.06),
             );
             painter.circle_filled(c, radius, p.card);
-            painter.circle_stroke(c, radius - 1.0, Stroke::new(2.0, p.accent));
+            painter.circle_stroke(c, radius - 1.0, Stroke::new(2.0_f32, p.accent));
             if state == StepState::Paused {
                 painter.text(
                     c,
@@ -593,7 +593,7 @@ pub fn stepper(ui: &mut Ui, labels: &[&str], current: usize, state: StepState) {
             }
         } else {
             painter.circle_filled(c, radius, p.card);
-            painter.circle_stroke(c, radius - 0.5, Stroke::new(1.0, p.stroke_strong));
+            painter.circle_stroke(c, radius - 0.5, Stroke::new(1.0_f32, p.stroke_strong));
             painter.text(
                 c,
                 Align2::CENTER_CENTER,
@@ -751,7 +751,7 @@ impl Toasts {
                         ui.add_space((1.0 - fade_in) * 12.0);
                         Frame::new()
                             .fill(p.card)
-                            .stroke(Stroke::new(1.0, p.stroke))
+                            .stroke(Stroke::new(1.0_f32, p.stroke))
                             .corner_radius(CornerRadius::same(size::RADIUS_CARD))
                             .shadow(ctx.style().visuals.popup_shadow)
                             .inner_margin(Margin::symmetric(14, 12))

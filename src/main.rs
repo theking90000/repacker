@@ -1372,7 +1372,7 @@ impl App {
             widgets::card_frame(p)
                 .inner_margin(egui::Margin::symmetric(16, 12))
                 .stroke(egui::Stroke::new(
-                    1.0,
+                    1.0_f32,
                     if selected {
                         p.accent.gamma_multiply(0.6)
                     } else {
@@ -2273,7 +2273,7 @@ fn dialog<R>(
         .frame(
             egui::Frame::new()
                 .fill(p.card)
-                .stroke(egui::Stroke::new(1.0, p.stroke))
+                .stroke(egui::Stroke::new(1.0_f32, p.stroke))
                 .corner_radius(egui::CornerRadius::same(size::RADIUS_CARD))
                 .shadow(ctx.style().visuals.window_shadow)
                 .inner_margin(egui::Margin::same(size::XL as i8)),

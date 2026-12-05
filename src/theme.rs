@@ -282,9 +282,9 @@ fn widget(fill: Color32, stroke: Color32, text: Color32, radius: u8) -> WidgetVi
     WidgetVisuals {
         bg_fill: fill,
         weak_bg_fill: fill,
-        bg_stroke: Stroke::new(1.0, stroke),
+        bg_stroke: Stroke::new(1.0_f32, stroke),
         corner_radius: CornerRadius::same(radius),
-        fg_stroke: Stroke::new(1.0, text),
+        fg_stroke: Stroke::new(1.0_f32, text),
         expansion: 0.0,
     }
 }
@@ -299,7 +299,7 @@ fn visuals(p: &Palette) -> Visuals {
     v.override_text_color = None;
     v.panel_fill = p.background;
     v.window_fill = p.card;
-    v.window_stroke = Stroke::new(1.0, p.stroke);
+    v.window_stroke = Stroke::new(1.0_f32, p.stroke);
     v.window_corner_radius = CornerRadius::same(size::RADIUS_CARD);
     v.menu_corner_radius = CornerRadius::same(size::RADIUS_CARD);
     v.window_shadow = Shadow {
@@ -325,10 +325,10 @@ fn visuals(p: &Palette) -> Visuals {
     } else {
         Color32::from_rgb(0xBF, 0xDB, 0xF2)
     };
-    v.selection.stroke = Stroke::new(1.0, p.accent);
-    v.text_cursor.stroke = Stroke::new(1.5, p.accent);
+    v.selection.stroke = Stroke::new(1.0_f32, p.accent);
+    v.text_cursor.stroke = Stroke::new(1.5_f32, p.accent);
     v.widgets.noninteractive = widget(p.card, p.stroke, p.text, r);
-    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.text);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.text);
     v.widgets.inactive = widget(p.control, p.stroke, p.text, r);
     v.widgets.hovered = widget(p.control_hover, p.stroke_strong, p.text, r);
     v.widgets.active = widget(p.control_pressed, p.stroke, p.text_secondary, r);
