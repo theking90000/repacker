@@ -1,0 +1,12 @@
+[package]
+name = "network-repacker"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "NetworkRepacker"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "=0.31.1", default-features = false, features = ["default_fonts", "glow"] }
