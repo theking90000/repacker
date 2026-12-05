@@ -2471,7 +2471,10 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "RepackStream",
         eframe::NativeOptions {
-            viewport: viewport.with_title("RepackStream"),
+            viewport: viewport.with_title("RepackStream").with_icon(
+                eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-256.png"))
+                    .expect("the embedded icon is a valid PNG"),
+            ),
             ..Default::default()
         },
         Box::new(|cc| {
