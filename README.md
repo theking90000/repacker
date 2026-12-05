@@ -1,4 +1,4 @@
-# <img src="assets/icon-256.png" alt="" width="40" align="center"> RepackStream
+# <img src="assets/icon-256.png" alt="" width="40" align="absmiddle"> RepackStream
 
 **A fast repack tool to distribute huge folders with a single link.**
 
