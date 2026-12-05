@@ -1,7 +1,8 @@
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
-    io::{self, Read},
+    fs,
+    io::{self, Read, Write},
     path::Path,
     sync::{Condvar, Mutex, mpsc},
     thread,
@@ -31,6 +32,120 @@ use crate::{
 };
 
 const CONCURRENCY: usize = 4;
+pub const EXPORT_STATE_DIRECTORY: &str = "NetworkRepacker-resume";
+const EXPORT_OWNER_FILE: &str = "owner.json";
+
+struct SourceExportState {
+    directory: crate::Directory,
+    _lock: fs::File,
+}
+
+impl SourceExportState {
+    fn open(source: &Path) -> io::Result<Self> {
+        let path = source.join(EXPORT_STATE_DIRECTORY);
+        let created = match fs::create_dir(&path) {
+            Ok(()) => true,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+            Err(error) => return Err(error),
+        };
+        let directory = crate::Directory::open(path)?;
+        let marker = directory.path().join(EXPORT_OWNER_FILE);
+        if created {
+            let identity = crate::resume::directory_id(directory.path())?;
+            let mut file = crate::new_file(&marker)?;
+            file.write_all(&serde_json::to_vec(&(
+                "NetworkRepacker-export-v1",
+                identity,
+            ))?)?;
+            file.sync_all()?;
+        }
+        Self::require_exact_name(source)?;
+        Self::validate_owner(directory.path())?;
+        // Check for unknown entries before creating the lock or any plan.
+        Self::validate_files(directory.path())?;
+        let state = Self {
+            _lock: crate::resume::lock_session(directory.path())?,
+            directory,
+        };
+        state.validate(source)?;
+        drop(tempfile::tempfile_in(state.directory.path())?);
+        Ok(state)
+    }
+
+    fn validate_owner(path: &Path) -> io::Result<()> {
+        let owner = crate::resume::read_state::<(String, [u32; 3])>(&path.join(EXPORT_OWNER_FILE))?;
+        let expected = (
+            "NetworkRepacker-export-v1".to_owned(),
+            crate::resume::directory_id(path)?,
+        );
+        if owner != Some(expected) {
+            return Err(invalid(format!(
+                "Dossier réservé non reconnu : {}",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_files(path: &Path) -> io::Result<()> {
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            if !matches!(
+                entry.file_name().to_str(),
+                Some(EXPORT_OWNER_FILE | "lock" | "export.json")
+            ) {
+                return Err(invalid(format!(
+                    "Entrée inattendue dans le dossier réservé : {}",
+                    entry.path().display()
+                )));
+            }
+            crate::resume::open_writable(&entry.path(), false)?;
+        }
+        Ok(())
+    }
+
+    fn require_exact_name(source: &Path) -> io::Result<()> {
+        // Exclude only the exact root entry, including on case-sensitive directories.
+        for entry in fs::read_dir(source)? {
+            if entry?.file_name() == EXPORT_STATE_DIRECTORY {
+                return Ok(());
+            }
+        }
+        Err(invalid(
+            "Le nom du dossier réservé ne correspond pas exactement",
+        ))
+    }
+
+    fn validate(&self, source: &Path) -> io::Result<()> {
+        Self::require_exact_name(source)?;
+        Self::validate_owner(self.directory.path())?;
+        Self::validate_files(self.directory.path())
+    }
+
+    fn scan(&self, source: &Path, progress: impl FnMut(usize, u64)) -> io::Result<Inventory> {
+        self.validate(source)?;
+        Inventory::scan_with_progress_excluding(source, Some(EXPORT_STATE_DIRECTORY), progress)
+    }
+}
+
+fn scan_export_without_source_state(
+    source: &Path,
+    progress: impl FnMut(usize, u64),
+) -> io::Result<Inventory> {
+    crate::windows::absent(&source.join(EXPORT_STATE_DIRECTORY))?;
+    let inventory = Inventory::scan_with_progress(source, progress)?;
+    crate::windows::absent(&source.join(EXPORT_STATE_DIRECTORY))?;
+    if inventory
+        .directories
+        .iter()
+        .any(|name| name == EXPORT_STATE_DIRECTORY)
+    {
+        return Err(invalid(
+            "Le dossier de reprise est apparu pendant l’indexation",
+        ));
+    }
+    Ok(inventory)
+}
 
 /// A path-style S3 destination. Credentials are explicit and remain in memory.
 pub struct S3Upload {
@@ -98,7 +213,7 @@ impl S3Upload {
         let id = Uuid::new_v4();
         let id = id.to_string();
         let source = DirectoryChain::open(source)?;
-        let inventory = Inventory::scan(source.path())?;
+        let inventory = scan_export_without_source_state(source.path(), |_, _| {})?;
         self.check_export_prefix(prefix, &inventory, block_size, None)?;
         let mut manifest = self.upload_blocks(
             &source,
@@ -107,6 +222,7 @@ impl S3Upload {
             prefix,
             &id,
             false,
+            || scan_export_without_source_state(source.path(), |_, _| {}),
             |_, _, _, _| {},
         )?;
         manifest.export_id = Some(id);
@@ -185,10 +301,63 @@ impl S3Upload {
         check_prefix(prefix)?;
         format::block_size(block_size)?;
         let source = crate::DirectoryChain::open(source)?;
+        crate::windows::absent(&source.path().join(EXPORT_STATE_DIRECTORY))?;
         let session = crate::resume::session_dir_outside(session, source.path())?;
         let _lock = crate::resume::lock_session(session.path())?;
-        let inventory = Inventory::scan_with_progress(source.path(), indexing)?;
-        let path = session.path().join("export.json");
+        let inventory = scan_export_without_source_state(source.path(), indexing)?;
+        self.export_with_plan(
+            &source,
+            prefix,
+            block_size,
+            session.path(),
+            inventory,
+            || scan_export_without_source_state(source.path(), |_, _| {}),
+            report,
+        )
+    }
+
+    /// Resumes from the visible, owned journal inside the source folder.
+    /// Returns the manifest key and any warning from cleanup after publication.
+    pub fn upload_from_source_state(
+        &self,
+        source: &Path,
+        prefix: &str,
+        block_size: u64,
+        indexing: impl FnMut(usize, u64),
+        report: impl FnMut(usize, usize, u64, u64),
+    ) -> io::Result<(String, Option<String>)> {
+        check_prefix(prefix)?;
+        format::block_size(block_size)?;
+        let source = DirectoryChain::open(source)?;
+        let state = SourceExportState::open(source.path())?;
+        let inventory = state.scan(source.path(), indexing)?;
+        state.validate(source.path())?;
+        let key = self.export_with_plan(
+            &source,
+            prefix,
+            block_size,
+            state.directory.path(),
+            inventory,
+            || state.scan(source.path(), |_, _| {}),
+            report,
+        )?;
+        let cleanup = state
+            .validate(source.path())
+            .and_then(|()| fs::remove_file(state.directory.path().join("export.json")));
+        Ok((key, cleanup.err().map(|error| error.to_string())))
+    }
+
+    fn export_with_plan(
+        &self,
+        source: &DirectoryChain,
+        prefix: &str,
+        block_size: u64,
+        session: &Path,
+        inventory: Inventory,
+        rescan: impl Fn() -> io::Result<Inventory>,
+        report: impl FnMut(usize, usize, u64, u64),
+    ) -> io::Result<String> {
+        let path = session.join("export.json");
         let saved = crate::resume::read_state::<ExportPlan>(&path)?;
         let continuing = saved.is_some();
         let plan = if let Some(plan) = saved {
@@ -239,9 +408,10 @@ impl S3Upload {
         if !present.is_empty() {
             // Validate every existing block against the source before issuing any PUT.
             encode_inventory(
-                &source,
+                source,
                 inventory.clone(),
                 block_size,
+                &rescan,
                 |_| {},
                 |index, block, _| {
                     if present.contains(&index)
@@ -255,7 +425,7 @@ impl S3Upload {
             self.require_absent(&key)?;
         }
         let mut manifest = self.upload_blocks(
-            &source, inventory, block_size, prefix, &plan.id, continuing, report,
+            source, inventory, block_size, prefix, &plan.id, continuing, rescan, report,
         )?;
         manifest.export_id = Some(plan.id);
         let mut encoded = Vec::new();
@@ -389,6 +559,7 @@ impl S3Upload {
         folder: &str,
         owner: &str,
         check_remote: bool,
+        rescan: impl FnOnce() -> io::Result<Inventory>,
         report: impl FnMut(usize, usize, u64, u64),
     ) -> io::Result<format::Manifest> {
         thread::scope(|scope| {
@@ -416,6 +587,7 @@ impl S3Upload {
                 source,
                 inventory,
                 block_size,
+                rescan,
                 |count| {
                     total.set(count);
                     report.borrow_mut()(0, count, 0, 0);

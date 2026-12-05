@@ -106,7 +106,7 @@ struct JournalHeader {
     destination: PathBuf,
 }
 
-fn directory_id(path: &Path) -> io::Result<[u32; 3]> {
+pub(crate) fn directory_id(path: &Path) -> io::Result<[u32; 3]> {
     let file = open_existing(path, true)?;
     let info = file_info(&file)?;
     Ok([

@@ -21,12 +21,11 @@ use eframe::egui;
 use network_repacker::{
     DEFAULT_BLOCK_SIZE,
     transport::{
-        RestoreControl, RestorePreparation, RestoreState, S3Upload, restore_https_with_phases,
-        verify_public_access,
+        EXPORT_STATE_DIRECTORY, RestoreControl, RestorePreparation, RestoreState, S3Upload,
+        restore_https_with_phases, verify_public_access,
     },
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 #[derive(Default, PartialEq)]
 enum Page {
@@ -48,7 +47,6 @@ struct Settings {
     public_base: String,
     manifest_url: String,
     destination: String,
-    generation: u64,
 }
 
 impl Default for Settings {
@@ -63,7 +61,6 @@ impl Default for Settings {
             public_base: String::new(),
             manifest_url: String::new(),
             destination: String::new(),
-            generation: 0,
         }
     }
 }
@@ -86,6 +83,7 @@ enum Event {
         key: String,
         url: String,
         access_error: Option<String>,
+        cleanup_warning: Option<String>,
     },
     Restored(Option<String>),
     RestoreCancelled,
@@ -192,9 +190,14 @@ impl App {
         self.restore_control = restore_control.clone();
         self.confirm_restore_cancel = false;
         self.message = if export {
-            "Préparation de l’export…"
+            format!(
+                "État de reprise de l’export : {}",
+                Path::new(settings.source.trim())
+                    .join(EXPORT_STATE_DIRECTORY)
+                    .display()
+            )
         } else {
-            "Lecture du manifeste…"
+            "Lecture du manifeste…".into()
         }
         .into();
         thread::spawn(move || {
@@ -206,7 +209,7 @@ impl App {
                 check_urls(&settings)?;
                 save_settings(&root, &settings)?;
                 if export {
-                    export_folder(&root, &settings, &sender, &ctx)
+                    export_folder(&settings, &sender, &ctx)
                 } else {
                     let written = Cell::new(0_u64);
                     let baseline = Cell::new(None);
@@ -338,6 +341,7 @@ impl App {
                     key,
                     url,
                     access_error,
+                    cleanup_warning,
                 }) => {
                     self.message = match &access_error {
                         Some(error) => {
@@ -345,6 +349,10 @@ impl App {
                         }
                         None => format!("Export terminé. Accès public vérifié.\n{key}"),
                     };
+                    if let Some(warning) = cleanup_warning {
+                        self.message
+                            .push_str(&format!("\nPlan de reprise conservé : {warning}"));
+                    }
                     self.link = Some((url, access_error.is_none()));
                     self.receiver = None;
                     break;
@@ -396,10 +404,6 @@ impl App {
         );
         ui.horizontal(|ui| {
             if ui.button("Exporter / reprendre").clicked() {
-                self.launch(ui.ctx(), true);
-            }
-            if ui.button("Nouvel export").clicked() {
-                self.settings.generation = self.settings.generation.wrapping_add(1);
                 self.launch(ui.ctx(), true);
             }
         });
@@ -610,12 +614,7 @@ fn save_settings(root: &Path, settings: &Settings) -> io::Result<()> {
     Ok(())
 }
 
-fn export_folder(
-    root: &Path,
-    s: &Settings,
-    sender: &Sender<Event>,
-    ctx: &egui::Context,
-) -> io::Result<Event> {
+fn export_folder(s: &Settings, sender: &Sender<Event>, ctx: &egui::Context) -> io::Result<Event> {
     let endpoint = s.endpoint.trim();
     let bucket = s.bucket.trim();
     let source = s.source.trim();
@@ -657,29 +656,19 @@ fn export_folder(
         .map_err(|_| io::Error::other("Impossible de charger le profil AWS local indiqué."))?;
     drop(runtime);
     let upload = S3Upload::new(endpoint, bucket, region, credentials)?;
-    let session_key = serde_json::to_vec(&(
-        source,
-        profile,
-        endpoint,
-        bucket,
-        region,
-        prefix,
-        s.generation,
-    ))?;
-    let sessions = root.join("exports");
-    fs::create_dir_all(&sessions)?;
-    let session = sessions.join(format!("{:x}", Sha256::digest(&session_key)));
     let status = |message: String| {
         let _ = sender.send(Event::Status(message));
         ctx.request_repaint();
     };
-    status("Indexation du dossier avant l’envoi…".into());
+    status(format!(
+        "Indexation avant l’envoi…\nÉtat de reprise : {}",
+        Path::new(source).join(EXPORT_STATE_DIRECTORY).display()
+    ));
     let mut last_update = Instant::now();
-    let key = upload.upload_resumable_with_byte_progress(
+    let (key, cleanup_warning) = upload.upload_from_source_state(
         Path::new(source),
         prefix,
         DEFAULT_BLOCK_SIZE,
-        &session,
         |files, bytes| {
             let _ = sender.send(Event::Indexing(files, bytes));
             ctx.request_repaint();
@@ -714,6 +703,7 @@ fn export_folder(
         key,
         url,
         access_error,
+        cleanup_warning,
     })
 }
 

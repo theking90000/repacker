@@ -52,10 +52,18 @@ impl Inventory {
         Self::scan_with_progress(root, |_, _| {})
     }
 
-    fn scan_with_progress(root: &Path, mut report: impl FnMut(usize, u64)) -> io::Result<Self> {
+    fn scan_with_progress(root: &Path, report: impl FnMut(usize, u64)) -> io::Result<Self> {
+        Self::scan_with_progress_excluding(root, None, report)
+    }
+
+    fn scan_with_progress_excluding(
+        root: &Path,
+        excluded_root_entry: Option<&str>,
+        mut report: impl FnMut(usize, u64),
+    ) -> io::Result<Self> {
         let mut bytes = 0_u64;
         let mut last = std::time::Instant::now();
-        let inventory = Self::scan_with_entries(root, |_, files, length| {
+        let inventory = Self::scan_entries(root, excluded_root_entry, |_, files, length| {
             let Some(length) = length else { return Ok(()) };
             bytes = bytes
                 .checked_add(length)
@@ -72,10 +80,18 @@ impl Inventory {
 
     fn scan_with_entries(
         root: &Path,
+        found: impl FnMut(usize, usize, Option<u64>) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        Self::scan_entries(root, None, found)
+    }
+
+    fn scan_entries(
+        root: &Path,
+        excluded_root_entry: Option<&str>,
         mut found: impl FnMut(usize, usize, Option<u64>) -> io::Result<()>,
     ) -> io::Result<Self> {
         let mut inventory = Self::default();
-        inventory.visit(root, "", &mut found)?;
+        inventory.visit(root, "", excluded_root_entry, &mut found)?;
         inventory.directories.sort_unstable();
         inventory.files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
         Ok(inventory)
@@ -85,6 +101,7 @@ impl Inventory {
         &mut self,
         root: &Path,
         relative: &str,
+        excluded_root_entry: Option<&str>,
         found: &mut impl FnMut(usize, usize, Option<u64>) -> io::Result<()>,
     ) -> io::Result<()> {
         for entry in fs::read_dir(root)? {
@@ -93,6 +110,9 @@ impl Inventory {
                 .file_name()
                 .into_string()
                 .map_err(|_| invalid("Nom source non Unicode"))?;
+            if relative.is_empty() && excluded_root_entry == Some(name.as_str()) {
+                continue;
+            }
             windows::validate_name(&name)?;
             let path = if relative.is_empty() {
                 name
@@ -108,7 +128,7 @@ impl Inventory {
             }
             if entry.file_type()?.is_dir() {
                 let dir = Directory::open(entry.path())?;
-                self.visit(dir.path(), &path, found)?;
+                self.visit(dir.path(), &path, None, found)?;
                 self.directories.push(path);
                 found(
                     self.files.len() + self.directories.len(),
@@ -240,6 +260,7 @@ pub fn pack_local(source: &Path, store: &Path, block_size: u64) -> io::Result<()
         &source_dir,
         inventory,
         block_size,
+        || Inventory::scan(source_dir.path()),
         |_| {},
         |id, _, bytes| {
             new_file(&staging_root.path().join(format::object_name(id)))?.write_all(&bytes)
@@ -255,6 +276,7 @@ fn encode_inventory(
     source: &DirectoryChain,
     inventory: Inventory,
     block_size: u64,
+    rescan: impl FnOnce() -> io::Result<Inventory>,
     indexed: impl FnOnce(usize),
     mut emit: impl FnMut(usize, &Block, Vec<u8>) -> io::Result<()>,
 ) -> io::Result<Manifest> {
@@ -330,7 +352,7 @@ fn encode_inventory(
         }
         Ok(())
     })?;
-    inventory.matches(&Inventory::scan(source.path())?)?;
+    inventory.matches(&rescan()?)?;
     manifest.validate()?;
     Ok(manifest)
 }
