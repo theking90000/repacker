@@ -32,7 +32,9 @@ fn signed_put_and_anonymous_get_fixture() -> io::Result<()> {
     let backing = objects.clone();
     // Export, successful restore, corruption, then retry of the last block and two HTTP errors.
     let server = thread::spawn(move || -> io::Result<()> {
-        for _ in 0..(7 + 7 + 7 + 1 + 1 + 2) {
+        // HEAD collision checks come on top and are not counted.
+        let mut counted = 0;
+        while counted < 7 + 7 + 7 + 1 + 1 + 2 {
             let (mut stream, _) = listener.accept()?;
             stream.set_nonblocking(false)?;
             stream.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -54,7 +56,19 @@ fn signed_put_and_anonymous_get_fixture() -> io::Result<()> {
             }
 
             let mut store = backing.lock().unwrap();
+            if method != "HEAD" {
+                counted += 1;
+            }
             let (status, body, extra) = match method {
+                "HEAD" => {
+                    assert!(headers["authorization"].starts_with("AWS4-HMAC-SHA256 "));
+                    let status = if store.contains_key(path) {
+                        "200 OK"
+                    } else {
+                        "404 Not Found"
+                    };
+                    (status, Vec::new(), "")
+                }
                 "PUT" => {
                     assert!(headers["authorization"].starts_with("AWS4-HMAC-SHA256 "));
                     assert!(!headers.contains_key("if-none-match"));
@@ -132,7 +146,18 @@ fn signed_put_and_anonymous_get_fixture() -> io::Result<()> {
         key.strip_suffix(MANIFEST).unwrap(),
         format::object_name(5)
     );
-    objects.lock().unwrap().get_mut(&last).unwrap()[0] ^= 1;
+    // Change the repeated byte value inside the zstd frame: it still decodes,
+    // to different bytes, so the SHA-256 check is what rejects it.
+    let corrupt = |objects: &Mutex<BTreeMap<String, Vec<u8>>>| {
+        let mut store = objects.lock().unwrap();
+        let block = store.get_mut(&last).unwrap();
+        let at = block
+            .iter()
+            .rposition(|byte| *byte == 73 || *byte == 72)
+            .unwrap();
+        block[at] ^= 73 ^ 72;
+    };
+    corrupt(&objects);
     let rejected = root.path().join("rejected");
     let err = restore_url(&url, &rejected, true).unwrap_err();
     assert!(err.to_string().contains("SHA-256"), "{err}");
@@ -141,7 +166,7 @@ fn signed_put_and_anonymous_get_fixture() -> io::Result<()> {
         assert!(err.to_string().contains(code), "{err}");
     }
     assert!(!rejected.exists());
-    objects.lock().unwrap().get_mut(&last).unwrap()[0] ^= 1;
+    corrupt(&objects);
     restore_url(&url, &rejected, true)?;
     assert_eq!(fs::read(rejected.join("nested/data"))?, bytes);
     join_worker_result(server.join())?;

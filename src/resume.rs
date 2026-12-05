@@ -20,7 +20,7 @@ use crate::{
 #[cfg(test)]
 use crate::{MAX_WINDOW_LOG, decode_block};
 
-const JOURNAL_RECORD: usize = 32;
+pub(crate) const JOURNAL_RECORD: usize = 32;
 const SESSION_VERSION: u32 = 1;
 
 pub(crate) fn session_dir(path: &Path) -> io::Result<DirectoryChain> {

@@ -227,6 +227,7 @@ fn durable_restore_rechecks_partial_data_and_recognizes_publication() -> io::Res
         .is_err()
     );
 
+    let header = fs::read(journal.join("restore.json"))?;
     requested.clear();
     resume::restore(&destination, &manifest, hash.clone(), |id, _| {
         requested.push(id);
@@ -237,8 +238,29 @@ fn durable_restore_rechecks_partial_data_and_recognizes_publication() -> io::Res
     assert_eq!(fs::read(destination.join("nested/data"))?, vec![8; 200]);
     assert_eq!(fs::metadata(destination.join("zero"))?.len(), 0);
     assert!(destination.join("nested/empty").is_dir());
+    // A successful restore removes its journal: the published folder is never reused.
+    assert!(!journal.exists());
+    let again = resume::restore(&destination, &manifest, hash.clone(), |_, _| {
+        panic!("Déjà finalisé")
+    });
+    assert_eq!(again.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+
+    // Interruption between publication and journal cleanup: the next run
+    // recognizes the published folder and only removes the journal.
+    fs::create_dir(&journal)?;
+    fs::write(journal.join("restore.json"), header)?;
+    fs::write(
+        journal.join("blocks"),
+        vec![0; manifest.blocks.len() * resume::JOURNAL_RECORD],
+    )?;
+    resume::write_state(
+        &journal.join("payload-id.json"),
+        &resume::directory_id(&destination)?,
+    )?;
     resume::restore(&destination, &manifest, hash, |_, _| {
         panic!("Déjà finalisé")
     })?;
+    assert!(!journal.exists());
+    assert_eq!(fs::read(destination.join("head"))?, b"abc");
     Ok(())
 }
