@@ -16,3 +16,12 @@ sha2 = "0.10"
 tempfile = "3"
 windows-sys = { version = "0.61", features = ["Win32_Globalization", "Win32_Storage_FileSystem"] }
 zstd = "0.13"
+aws-credential-types = "1"
+aws-sigv4 = { version = "1", default-features = false, features = ["sign-http", "http1"] }
+http = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+aws-config = { version = "1", default-features = false, features = ["rustls"] }
+tokio = { version = "1", features = ["rt-multi-thread"] }

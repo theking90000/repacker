@@ -13,6 +13,8 @@ pub(crate) const VERSION: u32 = 1;
 #[serde(deny_unknown_fields)]
 pub(crate) struct Manifest {
     pub version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export_id: Option<String>,
     pub block_size: u64,
     pub directories: Vec<String>,
     pub files: Vec<FileEntry>,
@@ -34,7 +36,7 @@ pub(crate) enum Codec {
     Zstd,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Block {
     pub offset: u64,

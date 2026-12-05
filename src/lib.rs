@@ -1,6 +1,7 @@
 #![cfg(windows)]
 
 mod format;
+pub mod transport;
 mod windows;
 
 use std::{
@@ -181,10 +182,27 @@ fn reject_inside(source: &Path, destination_parent: &Path) -> io::Result<()> {
 
 /// Packs a Windows directory into a new local validation store.
 pub fn pack_local(source: &Path, store: &Path, block_size: u64) -> io::Result<()> {
+    let source_dir = DirectoryChain::open(source)?;
+    let store = Destination::check(store)?;
+    reject_inside(source_dir.path(), store.parent.path())?;
+    let staging = store.stage()?;
+    let staging_root = Directory::open(staging.path().to_owned())?;
+    let manifest = encode_source(source, block_size, |id, _, bytes, _| {
+        new_file(&staging_root.path().join(format::object_name(id)))?.write_all(bytes)
+    })?;
+    let out = new_file(&staging_root.path().join(MANIFEST))?;
+    serde_json::to_writer(LimitedWriter(out, MAX_INDEX_SIZE), &manifest)?;
+    drop(staging_root);
+    store.publish(staging)
+}
+
+fn encode_source(
+    source: &Path,
+    block_size: u64,
+    mut emit: impl FnMut(usize, &Block, &[u8], bool) -> io::Result<()>,
+) -> io::Result<Manifest> {
     let block_size = format::block_size(block_size)?;
     let source = DirectoryChain::open(source)?;
-    let store = Destination::check(store)?;
-    reject_inside(source.path(), store.parent.path())?;
     let inventory = Inventory::scan(source.path())?;
     let mut total = 0_u64;
     let mut files = Vec::with_capacity(inventory.files.len());
@@ -199,16 +217,17 @@ pub fn pack_local(source: &Path, store: &Path, block_size: u64) -> io::Result<()
             .ok_or_else(|| invalid("Flux trop long"))?;
     }
     let count = format::block_count(total, block_size)?;
+    let mut emit_block =
+        |id, metadata: &Block, bytes: &[u8]| emit(id, metadata, bytes, id + 1 == count);
     let mut manifest = Manifest {
         version: VERSION,
+        export_id: None,
         block_size,
         directories: inventory.directories.clone(),
         files,
         blocks: Vec::with_capacity(count),
     };
     manifest.validate_paths()?;
-    let staging = store.stage()?;
-    let staging_root = Directory::open(staging.path().to_owned())?;
     let mut compressor = zstd::bulk::Compressor::new(ZSTD_LEVEL)?;
     let mut buffer = Vec::new();
     if total > 0 {
@@ -227,7 +246,7 @@ pub fn pack_local(source: &Path, store: &Path, block_size: u64) -> io::Result<()
             filled += length;
             remaining -= length as u64;
             if filled == buffer.len() {
-                write_block(staging_root.path(), &mut manifest, &mut compressor, &buffer)?;
+                write_block(&mut manifest, &mut compressor, &buffer, &mut emit_block)?;
                 filled = 0;
             }
         }
@@ -235,25 +254,22 @@ pub fn pack_local(source: &Path, store: &Path, block_size: u64) -> io::Result<()
     }
     if filled > 0 {
         write_block(
-            staging_root.path(),
             &mut manifest,
             &mut compressor,
             &buffer[..filled],
+            &mut emit_block,
         )?;
     }
     inventory.matches(&Inventory::scan(source.path())?)?;
     manifest.validate()?;
-    let out = new_file(&staging_root.path().join(MANIFEST))?;
-    serde_json::to_writer(LimitedWriter(out, MAX_INDEX_SIZE), &manifest)?;
-    drop(staging_root);
-    store.publish(staging)
+    Ok(manifest)
 }
 
 fn write_block(
-    root: &Path,
     manifest: &mut Manifest,
     compressor: &mut zstd::bulk::Compressor<'_>,
     bytes: &[u8],
+    emit: &mut impl FnMut(usize, &Block, &[u8]) -> io::Result<()>,
 ) -> io::Result<()> {
     let compressed = compressor.compress(bytes)?;
     let (codec, stored) = if compressed.len() < bytes.len() {
@@ -262,20 +278,21 @@ fn write_block(
         (Codec::Raw, bytes)
     };
     let id = manifest.blocks.len();
-    new_file(&root.join(format::object_name(id)))?.write_all(stored)?;
-    manifest.blocks.push(Block {
+    let metadata = Block {
         offset: id as u64 * manifest.block_size,
         length: bytes.len() as u64,
         stored_length: stored.len() as u64,
         codec,
         sha256: digest(stored),
-    });
+    };
+    emit(id, &metadata, stored)?;
+    manifest.blocks.push(metadata);
     Ok(())
 }
 
-struct LimitedWriter(File, u64);
+struct LimitedWriter<W>(W, u64);
 
-impl Write for LimitedWriter {
+impl<W: Write> Write for LimitedWriter<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if bytes.len() as u64 > self.1 {
             return Err(invalid("Manifeste trop volumineux"));
@@ -294,20 +311,17 @@ fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn read_block(
-    store: &Path,
+fn decode_block(
+    mut bytes: Vec<u8>,
     id: usize,
     block: &Block,
     decoder: &mut zstd::bulk::Decompressor<'_>,
 ) -> io::Result<Vec<u8>> {
-    let mut object = open_existing(&store.join(format::object_name(id)), false)?;
-    if object.metadata()?.len() != block.stored_length {
+    if bytes.len() as u64 != block.stored_length {
         return Err(invalid(format!(
             "Longueur stockée incorrecte pour le bloc {id}"
         )));
     }
-    let mut bytes = vec![0; block.stored_length as usize];
-    object.read_exact(&mut bytes)?;
     if digest(&bytes) != block.sha256 {
         return Err(invalid(format!("SHA-256 incorrect pour le bloc {id}")));
     }
@@ -335,13 +349,7 @@ pub fn restore_local(store: &Path, destination: &Path) -> io::Result<()> {
     let destination = Destination::check(destination)?;
     reject_inside(store.path(), destination.parent.path())?;
     let index = open_existing(&store.path().join(MANIFEST), false)?;
-    let mut bytes = Vec::new();
-    index.take(MAX_INDEX_SIZE + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_INDEX_SIZE {
-        return Err(invalid("Manifeste trop volumineux"));
-    }
-    let manifest: Manifest = serde_json::from_slice(&bytes)?;
-    drop(bytes);
+    let manifest = parse_index(index)?;
     manifest.validate()?;
     // Check all object types and stored lengths before creating output.
     for (id, block) in manifest.blocks.iter().enumerate() {
@@ -352,16 +360,48 @@ pub fn restore_local(store: &Path, destination: &Path) -> io::Result<()> {
             )));
         }
     }
+    restore_checked(&destination, &manifest, |id, block| {
+        let mut object = open_existing(&store.path().join(format::object_name(id)), false)?;
+        if object.metadata()?.len() != block.stored_length {
+            return Err(invalid(format!(
+                "Longueur stockée incorrecte pour le bloc {id}"
+            )));
+        }
+        let mut bytes = vec![0; block.stored_length as usize];
+        object.read_exact(&mut bytes)?;
+        Ok(bytes)
+    })
+}
+
+fn parse_index(input: impl Read) -> io::Result<Manifest> {
+    let mut bytes = Vec::new();
+    input.take(MAX_INDEX_SIZE + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_INDEX_SIZE {
+        return Err(invalid("Manifeste trop volumineux"));
+    }
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+fn restore_checked(
+    destination: &Destination,
+    manifest: &Manifest,
+    load: impl FnMut(usize, &Block) -> io::Result<Vec<u8>>,
+) -> io::Result<()> {
     let staging = destination.stage()?;
     let staging_root = Directory::open(staging.path().to_owned())?;
-    restore_files(store.path(), staging_root.path(), manifest)?;
+    restore_files(staging_root.path(), manifest, load)?;
     drop(staging_root);
     destination.publish(staging)
 }
 
-fn restore_files(store: &Path, output: &Path, mut manifest: Manifest) -> io::Result<()> {
-    manifest.directories.sort_unstable();
-    for directory in &manifest.directories {
+fn restore_files(
+    output: &Path,
+    manifest: &Manifest,
+    mut load: impl FnMut(usize, &Block) -> io::Result<Vec<u8>>,
+) -> io::Result<()> {
+    let mut directories = manifest.directories.iter().collect::<Vec<_>>();
+    directories.sort_unstable();
+    for directory in directories {
         let path = output.join(directory);
         let _parents = DirectoryChain::open(path.parent().expect("staging has a parent"))?;
         fs::create_dir(path)?;
@@ -383,7 +423,7 @@ fn restore_files(store: &Path, output: &Path, mut manifest: Manifest) -> io::Res
                     .next()
                     .ok_or_else(|| invalid("Flux de blocs incomplet"))?;
                 drop(block);
-                block = read_block(store, id, metadata, &mut decoder)?;
+                block = decode_block(load(id, metadata)?, id, metadata, &mut decoder)?;
                 cursor = 0;
             }
             let length = remaining.min((block.len() - cursor) as u64) as usize;
