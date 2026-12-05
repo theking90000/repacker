@@ -6,7 +6,10 @@ use std::{
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, Sender},
+    },
     thread,
 };
 
@@ -15,7 +18,9 @@ use aws_credential_types::provider::ProvideCredentials;
 use eframe::egui;
 use network_repacker::{
     DEFAULT_BLOCK_SIZE,
-    transport::{S3Upload, restore_https_with_write_progress, verify_public_access},
+    transport::{
+        RestoreControl, RestoreState, S3Upload, restore_https_controlled, verify_public_access,
+    },
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -71,6 +76,7 @@ enum Event {
         access_error: Option<String>,
     },
     Restored,
+    RestoreCancelled,
     Error(String),
 }
 
@@ -83,6 +89,8 @@ struct App {
     progress: Option<(usize, usize)>,
     indexed: Option<(usize, u64)>,
     restore_written: Option<u64>,
+    restore_control: Option<Arc<RestoreControl>>,
+    confirm_restore_cancel: bool,
     link: Option<(String, bool)>,
 }
 
@@ -101,6 +109,8 @@ impl App {
             progress: None,
             indexed: None,
             restore_written: None,
+            restore_control: None,
+            confirm_restore_cancel: false,
             link: None,
         }
     }
@@ -115,6 +125,9 @@ impl App {
         self.progress = None;
         self.indexed = None;
         self.restore_written = None;
+        let restore_control = (!export).then(|| Arc::new(RestoreControl::default()));
+        self.restore_control = restore_control.clone();
+        self.confirm_restore_cancel = false;
         self.message = if export {
             "Préparation de l’export…"
         } else {
@@ -134,9 +147,10 @@ impl App {
                 } else {
                     let written = std::cell::Cell::new(0);
                     let mut last_update = std::time::Instant::now();
-                    restore_https_with_write_progress(
+                    let published = restore_https_controlled(
                         settings.manifest_url.trim(),
                         Path::new(settings.destination.trim()),
+                        restore_control.as_deref().expect("restore control"),
                         |done, total| {
                             report(Event::RestoreWritten(written.get()));
                             report(Event::Progress("Restauration".into(), done, total));
@@ -149,7 +163,11 @@ impl App {
                             }
                         },
                     )?;
-                    Ok(Event::Restored)
+                    Ok(if published {
+                        Event::Restored
+                    } else {
+                        Event::RestoreCancelled
+                    })
                 }
             };
             report(task().unwrap_or_else(|error| Event::Error(error.to_string())));
@@ -186,6 +204,12 @@ impl App {
                 }
                 Ok(Event::Restored) => {
                     self.message = "Restauration terminée.".into();
+                    self.receiver = None;
+                    break;
+                }
+                Ok(Event::RestoreCancelled) => {
+                    self.message =
+                        "Restauration annulée. Données partielles et journal supprimés.".into();
                     self.receiver = None;
                     break;
                 }
@@ -276,6 +300,47 @@ impl eframe::App for App {
                     ui.label("Aucun transfert en cours.");
                 }
                 if self.receiver.is_some() {
+                    if let Some(control) = &self.restore_control {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                        let state = control.state();
+                        ui.horizontal(|ui| {
+                            match state {
+                                RestoreState::Running => {
+                                    if ui.button("Pause").clicked() { control.pause(); }
+                                }
+                                RestoreState::Pausing => { ui.label("Mise en pause…"); }
+                                RestoreState::Paused => {
+                                    if ui.button("Reprendre").clicked() { control.resume(); }
+                                }
+                                RestoreState::Cancelling => { ui.label("Annulation en cours…"); }
+                                RestoreState::Publishing => { ui.label("Publication locale…"); }
+                            }
+                            if matches!(state, RestoreState::Running | RestoreState::Pausing | RestoreState::Paused)
+                                && ui.button("Annuler et supprimer…").clicked()
+                            {
+                                self.confirm_restore_cancel = true;
+                            }
+                        });
+                        if self.confirm_restore_cancel
+                            && !matches!(state, RestoreState::Publishing | RestoreState::Cancelling)
+                        {
+                            egui::Window::new("Annuler la restauration ?")
+                                .collapsible(false)
+                                .resizable(false)
+                                .show(ctx, |ui| {
+                                    ui.label("Les données partielles et le journal de cette restauration seront supprimés.");
+                                    ui.horizontal(|ui| {
+                                        if ui.button("Conserver la restauration").clicked() {
+                                            self.confirm_restore_cancel = false;
+                                        }
+                                        if ui.button("Confirmer l’annulation et la suppression").clicked() {
+                                            control.cancel();
+                                            self.confirm_restore_cancel = false;
+                                        }
+                                    });
+                                });
+                        }
+                    }
                     if let Some((files, bytes)) = self.indexed {
                         let size = if bytes >= 1_000_000_000 {
                             format!("{:.2} GB", bytes as f64 / 1e9)

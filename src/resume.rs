@@ -12,12 +12,13 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 use crate::{
-    Destination, Directory, DirectoryChain, LimitedWriter, MAX_INDEX_SIZE, MAX_WINDOW_LOG,
-    Manifest, decode_block,
+    Destination, Directory, DirectoryChain, LimitedWriter, MAX_INDEX_SIZE, Manifest,
     format::{Block, FileEntry},
     open_existing,
     windows::{self, invalid},
 };
+#[cfg(test)]
+use crate::{MAX_WINDOW_LOG, decode_block};
 
 const JOURNAL_RECORD: usize = 32;
 const SESSION_VERSION: u32 = 1;
@@ -130,6 +131,7 @@ pub(crate) fn restore(
     restore_with_progress(destination_path, manifest, manifest_sha256, load, |_| {})
 }
 
+#[cfg(test)]
 pub(crate) fn restore_with_progress(
     destination_path: &Path,
     manifest: &Manifest,
@@ -143,23 +145,34 @@ pub(crate) fn restore_with_progress(
         destination_path,
         manifest,
         manifest_sha256,
-        |id, block| {
+        |index| {
+            let Some(id) = index else {
+                return Ok(RestoreStep::Publish);
+            };
+            let block = &manifest.blocks[id];
             let decoded = decode_block(load(id, block)?, id, block, &mut decoder)?;
-            Ok(Box::new(io::Cursor::new(decoded)))
+            Ok(RestoreStep::Read(Box::new(io::Cursor::new(decoded))))
         },
         |done, _| report(done),
         |_| {},
     )
+    .map(|_| ())
+}
+
+pub(crate) enum RestoreStep {
+    Read(Box<dyn Read>),
+    Publish,
+    Cancel,
 }
 
 pub(crate) fn restore_streaming(
     destination_path: &Path,
     manifest: &Manifest,
     manifest_sha256: String,
-    mut load: impl FnMut(usize, &Block) -> io::Result<Box<dyn Read>>,
+    mut step: impl FnMut(Option<usize>) -> io::Result<RestoreStep>,
     mut report: impl FnMut(usize, usize),
     mut written: impl FnMut(u64),
-) -> io::Result<()> {
+) -> io::Result<bool> {
     manifest.validate()?;
     let destination = Destination::resolve(destination_path)?;
     let parent = destination.parent.path().canonicalize()?;
@@ -190,6 +203,11 @@ pub(crate) fn restore_streaming(
         }
         None => {
             windows::absent(&final_path)?;
+            for entry in fs::read_dir(journal_dir.path())? {
+                if entry?.file_name() != "lock" {
+                    return Err(invalid("Journal préexistant sans identité"));
+                }
+            }
             write_state(&header, &identity)?;
         }
         _ => {}
@@ -212,13 +230,15 @@ pub(crate) fn restore_streaming(
                         .map_or(0, |block| block.offset + block.length),
                 );
                 report(manifest.blocks.len(), manifest.blocks.len());
-                return Ok(());
+                return Ok(true);
             }
             return Err(error);
         }
         Err(error) => return Err(error),
     }
-    ensure_dir(&payload)?;
+    if saved_id.is_none() {
+        fs::create_dir(&payload)?;
+    }
     let work = Directory::open(payload.clone())?;
     let id = directory_id(work.path())?;
     match saved_id {
@@ -266,44 +286,116 @@ pub(crate) fn restore_streaming(
             .partition_point(|file| file.offset + file.length <= block.offset)
     });
     let mut buffer = [0; 64 * 1024];
-    for (id, block) in manifest.blocks.iter().enumerate().skip(first_bad) {
-        let mut decoded = load(id, block)?;
-        let mut hash = Sha256::new();
-        let mut logical_offset = block.offset;
-        visit_ranges(
-            &manifest.files,
-            block,
-            &mut cursor,
-            |file, file_offset, _, mut length| {
-                let path = work.path().join(&file.path);
-                let _parents =
-                    DirectoryChain::open(path.parent().ok_or_else(|| invalid("Parent absent"))?)?;
-                let mut output = open_writable(&path, false)?;
-                output.seek(SeekFrom::Start(file_offset))?;
-                while length > 0 {
-                    let size = length.min(buffer.len());
-                    let bytes = &mut buffer[..size];
-                    decoded.read_exact(bytes)?;
-                    output.write_all(bytes)?;
-                    hash.update(bytes);
-                    logical_offset += size as u64;
-                    written(logical_offset);
-                    length -= size;
-                }
-                output.sync_all()
-            },
-        )?;
-        if decoded.read(&mut [0])? != 0 || logical_offset != block.offset + block.length {
-            return Err(invalid(format!(
-                "Longueur décodée invalide pour le bloc {id}"
-            )));
+    let publish = 'restore: {
+        for (id, block) in manifest.blocks.iter().enumerate().skip(first_bad) {
+            let mut decoded = match step(Some(id))? {
+                RestoreStep::Read(reader) => reader,
+                RestoreStep::Cancel => break 'restore false,
+                RestoreStep::Publish => return Err(invalid("Publication prématurée")),
+            };
+            let mut hash = Sha256::new();
+            let mut logical_offset = block.offset;
+            visit_ranges(
+                &manifest.files,
+                block,
+                &mut cursor,
+                |file, file_offset, _, mut length| {
+                    let path = work.path().join(&file.path);
+                    let _parents = DirectoryChain::open(
+                        path.parent().ok_or_else(|| invalid("Parent absent"))?,
+                    )?;
+                    let mut output = open_writable(&path, false)?;
+                    output.seek(SeekFrom::Start(file_offset))?;
+                    while length > 0 {
+                        let size = length.min(buffer.len());
+                        let bytes = &mut buffer[..size];
+                        decoded.read_exact(bytes)?;
+                        output.write_all(bytes)?;
+                        hash.update(bytes);
+                        logical_offset += size as u64;
+                        written(logical_offset);
+                        length -= size;
+                    }
+                    output.sync_all()
+                },
+            )?;
+            if decoded.read(&mut [0])? != 0 || logical_offset != block.offset + block.length {
+                return Err(invalid(format!(
+                    "Longueur décodée invalide pour le bloc {id}"
+                )));
+            }
+            progress.write_all(&hash.finalize())?;
+            progress.sync_all()?;
+            report(id + 1, manifest.blocks.len());
         }
-        progress.write_all(&hash.finalize())?;
-        progress.sync_all()?;
-        report(id + 1, manifest.blocks.len());
-    }
+        match step(None)? {
+            RestoreStep::Publish => true,
+            RestoreStep::Cancel => false,
+            RestoreStep::Read(_) => return Err(invalid("Bloc inattendu")),
+        }
+    };
     drop(work);
-    windows::publish(&payload, &parent, &destination.name)
+    if publish {
+        windows::publish(&payload, &parent, &destination.name)?;
+    } else {
+        drop(progress);
+        windows::absent(&final_path)?;
+        if read_state::<JournalHeader>(&header)?.as_ref() != Some(&identity)
+            || read_state::<[u32; 3]>(&payload_identity)? != Some(id)
+            || directory_id(&payload)? != id
+        {
+            return Err(invalid(
+                "Propriété de la restauration non confirmée. Aucune suppression.",
+            ));
+        }
+        remove_restore_data(journal_dir.path(), &payload, manifest)?;
+    }
+    Ok(publish)
+}
+
+fn remove_restore_data(journal: &Path, payload: &Path, manifest: &Manifest) -> io::Result<()> {
+    check_tree(payload, manifest)?;
+    for entry in fs::read_dir(journal)? {
+        let entry = entry?;
+        if !matches!(
+            entry.file_name().to_str(),
+            Some("payload" | "payload-id.json" | "restore.json" | "blocks" | "lock")
+        ) {
+            return Err(invalid(
+                "Fichier inconnu dans le journal. Aucune suppression.",
+            ));
+        }
+    }
+    let state_files = ["blocks", "payload-id.json", "restore.json"];
+    for name in state_files {
+        open_writable(&journal.join(name), false)?;
+    }
+    for file in &manifest.files {
+        let path = payload.join(&file.path);
+        let _parents =
+            DirectoryChain::open(path.parent().ok_or_else(|| invalid("Parent absent"))?)?;
+        open_writable(&path, false)?;
+    }
+    for file in &manifest.files {
+        let path = payload.join(&file.path);
+        let _parents =
+            DirectoryChain::open(path.parent().ok_or_else(|| invalid("Parent absent"))?)?;
+        fs::remove_file(path)?;
+    }
+    let mut directories = manifest.directories.iter().collect::<Vec<_>>();
+    directories.sort_unstable_by_key(|path| std::cmp::Reverse(path.len()));
+    for directory in directories {
+        let path = payload.join(directory);
+        let _parents =
+            DirectoryChain::open(path.parent().ok_or_else(|| invalid("Parent absent"))?)?;
+        fs::remove_dir(path)?;
+    }
+    fs::remove_dir(payload)?;
+    for name in state_files {
+        fs::remove_file(journal.join(name))?;
+    }
+    // Keep the lock pathname stable while this session is locked.
+    Ok(())
 }
 
 fn prepare_tree(root: &Path, manifest: &Manifest) -> io::Result<()> {

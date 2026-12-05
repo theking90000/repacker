@@ -3,7 +3,7 @@ use std::{
     collections::VecDeque,
     io::{self, Read},
     path::Path,
-    sync::mpsc,
+    sync::{Condvar, Mutex, mpsc},
     thread,
     time::{Duration, SystemTime},
 };
@@ -623,7 +623,15 @@ pub fn restore_https(manifest_url: &str, destination: &Path) -> io::Result<()> {
 
 fn restore_url(manifest_url: &str, destination: &Path, loopback_http: bool) -> io::Result<()> {
     let url = secure_url(manifest_url, loopback_http)?;
-    restore_http(client(loopback_http)?, url, destination, |_, _| {}, |_| {})
+    restore_http(
+        client(loopback_http)?,
+        url,
+        destination,
+        &RestoreControl::default(),
+        |_, _| {},
+        |_| {},
+    )
+    .map(|_| ())
 }
 
 /// Checks that the unsigned URL serves a valid manifest and all objects answer
@@ -699,10 +707,74 @@ pub fn restore_https_with_write_progress(
     confirmed: impl FnMut(usize, usize),
     written: impl FnMut(u64),
 ) -> io::Result<()> {
+    restore_https_controlled(
+        manifest_url,
+        destination,
+        &RestoreControl::default(),
+        confirmed,
+        written,
+    )
+    .map(|_| ())
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum RestoreState {
+    #[default]
+    Running,
+    Pausing,
+    Paused,
+    Cancelling,
+    Publishing,
+}
+
+#[derive(Default)]
+pub struct RestoreControl {
+    state: Mutex<RestoreState>,
+    changed: Condvar,
+}
+
+impl RestoreControl {
+    pub fn state(&self) -> RestoreState {
+        *self.state.lock().unwrap()
+    }
+
+    pub fn pause(&self) {
+        let mut state = self.state.lock().unwrap();
+        if *state == RestoreState::Running {
+            *state = RestoreState::Pausing;
+        }
+    }
+
+    pub fn resume(&self) {
+        let mut state = self.state.lock().unwrap();
+        if *state == RestoreState::Paused {
+            *state = RestoreState::Running;
+            self.changed.notify_one();
+        }
+    }
+
+    pub fn cancel(&self) {
+        let mut state = self.state.lock().unwrap();
+        if *state != RestoreState::Publishing {
+            *state = RestoreState::Cancelling;
+            self.changed.notify_one();
+        }
+    }
+}
+
+/// Returns false after a confirmed cancellation and cleanup.
+pub fn restore_https_controlled(
+    manifest_url: &str,
+    destination: &Path,
+    control: &RestoreControl,
+    confirmed: impl FnMut(usize, usize),
+    written: impl FnMut(u64),
+) -> io::Result<bool> {
     restore_http(
         client(false)?,
         secure_url(manifest_url, false)?,
         destination,
+        control,
         confirmed,
         written,
     )
@@ -712,9 +784,11 @@ fn restore_http(
     client: Client,
     url: Url,
     destination: &Path,
+    control: &RestoreControl,
     report: impl FnMut(usize, usize),
     written: impl FnMut(u64),
-) -> io::Result<()> {
+) -> io::Result<bool> {
+    use crate::resume::RestoreStep;
     let bytes = read_index_bytes(get(&client, url.clone())?)?;
     let manifest = parse_index(bytes.as_slice())?;
     let hash = crate::digest(&bytes);
@@ -722,12 +796,32 @@ fn restore_http(
 
     thread::scope(|scope| {
         let mut pending = VecDeque::new();
+        let mut current = None::<thread::ScopedJoinHandle<'_, io::Result<()>>>;
         crate::resume::restore_streaming(
             destination,
             &manifest,
             hash,
-            |index, _| {
-                while pending.len() < CONCURRENCY {
+            |index| {
+                if let Some(worker) = current.take() {
+                    join_worker(worker)?;
+                }
+                let mut state = control.state.lock().unwrap();
+                if pending.is_empty() {
+                    if *state == RestoreState::Pausing {
+                        *state = RestoreState::Paused;
+                    }
+                    while *state == RestoreState::Paused {
+                        state = control.changed.wait(state).unwrap();
+                    }
+                    if *state == RestoreState::Cancelling {
+                        return Ok(RestoreStep::Cancel);
+                    }
+                }
+                let Some(index) = index else {
+                    *state = RestoreState::Publishing;
+                    return Ok(RestoreStep::Publish);
+                };
+                while *state == RestoreState::Running && pending.len() < CONCURRENCY {
                     let id = index + pending.len();
                     let Some(block) = manifest.blocks.get(id) else {
                         break;
@@ -735,19 +829,22 @@ fn restore_http(
                     let (send, receive) = mpsc::sync_channel(2);
                     let client = &client;
                     let url = &url;
-                    thread::Builder::new().spawn_scoped(scope, move || {
+                    let worker = thread::Builder::new().spawn_scoped(scope, move || {
                         let result = stream_block(client, url, id, block, &send).map_err(|error| {
                             io::Error::new(error.kind(), format!("Bloc {id} : {error}"))
                         });
                         let _ = send.send(result.map(|()| Vec::new()));
+                        Ok(())
                     })?;
-                    pending.push_back(receive);
+                    pending.push_back((receive, worker));
                 }
-                let receive = pending.pop_front().ok_or_else(|| invalid("Bloc absent"))?;
-                Ok(Box::new(BlockPipe {
+                let (receive, worker) =
+                    pending.pop_front().ok_or_else(|| invalid("Bloc absent"))?;
+                current = Some(worker);
+                Ok(RestoreStep::Read(Box::new(BlockPipe {
                     receive,
                     chunk: io::Cursor::new(Vec::new()),
-                }))
+                })))
             },
             report,
             written,
