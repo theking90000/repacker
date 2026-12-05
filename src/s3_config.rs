@@ -22,7 +22,7 @@ use windows_sys::Win32::{
 
 use crate::Settings;
 
-pub const FILE_NAME: &str = "NetworkRepacker.s3.json";
+pub const FILE_NAME: &str = "RepackStream.s3.json";
 const MAX_FILE_SIZE: u64 = 256 * 1024;
 
 #[derive(Clone, Default)]

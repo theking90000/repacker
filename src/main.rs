@@ -23,7 +23,7 @@ use std::{
 
 use aws_credential_types::Credentials;
 use eframe::egui;
-use network_repacker::{
+use repack_stream::{
     DEFAULT_BLOCK_SIZE,
     transport::{
         EXPORT_STATE_DIRECTORY, RestoreControl, RestorePreparation, RestoreState, S3Upload,
@@ -685,7 +685,7 @@ impl App {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.label(
-                            egui::RichText::new("NetworkRepacker")
+                            egui::RichText::new("RepackStream")
                                 .font(semibold(14.5))
                                 .color(p.text),
                         );
@@ -1006,7 +1006,7 @@ impl App {
                 || {
                     folder_picker::select(true).map(|folder| {
                         folder
-                            .join(tr!("NetworkRepacker-restaure", "NetworkRepacker-restored"))
+                            .join(tr!("RepackStream-restaure", "RepackStream-restored"))
                             .to_string_lossy()
                             .into_owned()
                     })
@@ -1093,8 +1093,8 @@ impl App {
                     folder_picker::select(true).map(|folder| {
                         folder
                             .join(tr!(
-                                "NetworkRepacker-extracteur.exe",
-                                "NetworkRepacker-extractor.exe"
+                                "RepackStream-extracteur.exe",
+                                "RepackStream-extractor.exe"
                             ))
                             .to_string_lossy()
                             .into_owned()
@@ -1248,7 +1248,7 @@ impl App {
             || {
                 folder_picker::select(true).map(|folder| {
                     folder
-                        .join(tr!("NetworkRepacker-restaure", "NetworkRepacker-restored"))
+                        .join(tr!("RepackStream-restaure", "RepackStream-restored"))
                         .to_string_lossy()
                         .into_owned()
                 })
@@ -2392,7 +2392,7 @@ fn export_folder(
         keys.secret,
         (!keys.token.is_empty()).then_some(keys.token),
         None,
-        "NetworkRepacker",
+        "RepackStream",
     );
     let upload = S3Upload::new(endpoint, bucket, region, credentials)?;
     let status = |message: String| {
@@ -2461,9 +2461,9 @@ fn main() -> eframe::Result {
             .with_min_inner_size([380.0, 190.0])
     };
     eframe::run_native(
-        "NetworkRepacker",
+        "RepackStream",
         eframe::NativeOptions {
-            viewport: viewport.with_title("NetworkRepacker"),
+            viewport: viewport.with_title("RepackStream"),
             ..Default::default()
         },
         Box::new(|cc| {
@@ -2551,11 +2551,11 @@ mod smoke {
         let src = temp.path().join("source");
         let dst = temp.path().join("restored");
         fs::create_dir_all(src.join("nested/empty"))?;
-        let original = b"NetworkRepacker desktop smoke: synthetic data only";
+        let original = b"RepackStream desktop smoke: synthetic data only";
         fs::write(src.join("nested/data.txt"), original)?;
         fs::write(src.join("empty.txt"), [])?;
         let setting = |name| {
-            std::env::var(format!("NETWORKREPACKER_TEST_S3_{name}"))
+            std::env::var(format!("REPACKSTREAM_TEST_S3_{name}"))
                 .map_err(|_| io::Error::other("Paramètre de smoke S3 absent"))
         };
         let state = temp.path().join(s3_config::FILE_NAME);
@@ -2572,7 +2572,7 @@ mod smoke {
         connection.target.region = setting("REGION")?;
         app.connections.push(connection);
         app.selected_connection = Some(0);
-        app.settings.prefix = "networkrepacker-test".into();
+        app.settings.prefix = "repackstream-test".into();
         run(&mut app, true)?;
         eprintln!("{}", app.message);
         let (url, verified) = app

@@ -11,7 +11,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 /// Fixed marker ending an extractor. Never at the end of a normal build.
-const MARKER: &[u8; 16] = b"NRPK-EXTRACT-END";
+const MARKER: &[u8; 16] = b"RPST-EXTRACT-END";
 /// Upper bound for the embedded config, far above a manifest URL.
 const MAX_CONFIG: u32 = 8 * 1024;
 const VERSION: u32 = 1;
@@ -163,7 +163,7 @@ pub fn create(source: &Path, output: &Path, url: &str, overwrite: bool) -> io::R
     }
     input.seek(SeekFrom::Start(0))?;
     let mut temp = tempfile::Builder::new()
-        .prefix(".NetworkRepacker-extractor")
+        .prefix(".RepackStream-extractor")
         .suffix(".tmp")
         .tempfile_in(&parent)?;
     io::copy(&mut input, temp.as_file_mut())?;

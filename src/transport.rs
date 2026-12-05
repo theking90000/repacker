@@ -32,7 +32,7 @@ use crate::{
 };
 
 const CONCURRENCY: usize = 4;
-pub const EXPORT_STATE_DIRECTORY: &str = "NetworkRepacker-resume";
+pub const EXPORT_STATE_DIRECTORY: &str = "RepackStream-resume";
 const EXPORT_OWNER_FILE: &str = "owner.json";
 const EXPORT_JOURNAL_FILE: &str = "blocks.jsonl";
 const MAX_JOURNAL_SIZE: u64 = 512 * 1024 * 1024;
@@ -55,10 +55,7 @@ impl SourceExportState {
         if created {
             let identity = crate::resume::directory_id(directory.path())?;
             let mut file = crate::new_file(&marker)?;
-            file.write_all(&serde_json::to_vec(&(
-                "NetworkRepacker-export-v1",
-                identity,
-            ))?)?;
+            file.write_all(&serde_json::to_vec(&("RepackStream-export-v1", identity))?)?;
             file.sync_all()?;
         }
         Self::require_exact_name(source)?;
@@ -77,7 +74,7 @@ impl SourceExportState {
     fn validate_owner(path: &Path) -> io::Result<()> {
         let owner = crate::resume::read_state::<(String, [u32; 3])>(&path.join(EXPORT_OWNER_FILE))?;
         let expected = (
-            "NetworkRepacker-export-v1".to_owned(),
+            "RepackStream-export-v1".to_owned(),
             crate::resume::directory_id(path)?,
         );
         if owner != Some(expected) {

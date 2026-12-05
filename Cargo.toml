@@ -1,12 +1,12 @@
 [package]
-name = "network-repacker"
+name = "repack-stream"
 version = "0.1.0"
 edition = "2024"
 publish = false
 license = "MIT"
 
 [[bin]]
-name = "NetworkRepacker"
+name = "RepackStream"
 path = "src/main.rs"
 
 [dependencies]

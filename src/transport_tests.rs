@@ -174,7 +174,7 @@ fn configured_s3_synthetic_round_trip() -> io::Result<()> {
     drop(runtime);
 
     let upload = S3Upload::new(&endpoint, &bucket, &region, credentials)?;
-    let key = upload.upload(&source, "networkrepacker-test", 64)?;
+    let key = upload.upload(&source, "repackstream-test", 64)?;
     eprintln!("Clé de manifeste créée : {key}");
     let prefix = key.strip_suffix(MANIFEST).unwrap();
     let cached = root.path().join("authenticated-store");
@@ -252,7 +252,7 @@ fn configured_s3_synthetic_round_trip() -> io::Result<()> {
 }
 
 fn test_setting(setting: &str) -> io::Result<String> {
-    let key = format!("NETWORKREPACKER_TEST_S3_{setting}");
+    let key = format!("REPACKSTREAM_TEST_S3_{setting}");
     std::env::var(&key).map_err(|_| invalid(format!("Paramètre de test absent : {key}")))
 }
 

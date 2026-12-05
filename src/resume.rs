@@ -226,12 +226,12 @@ pub(crate) fn restore_streaming(
         &destination
             .parent
             .path()
-            .join(format!(".networkrepacker-lock-{session_key}")),
+            .join(format!(".repackstream-lock-{session_key}")),
     )?;
     let journal_path = destination
         .parent
         .path()
-        .join(format!(".networkrepacker-restore-{session_key}"));
+        .join(format!(".repackstream-restore-{session_key}"));
     if !journal_path.try_exists()? {
         windows::absent(&final_path)?;
     }

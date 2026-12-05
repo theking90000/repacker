@@ -222,7 +222,7 @@ impl Destination {
 
     fn stage(&self) -> io::Result<tempfile::TempDir> {
         tempfile::Builder::new()
-            .prefix(".networkrepacker-")
+            .prefix(".repackstream-")
             .tempdir_in(self.parent.path())
     }
 

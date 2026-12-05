@@ -200,7 +200,7 @@ fn durable_restore_rechecks_partial_data_and_recognizes_publication() -> io::Res
             entry
                 .file_name()
                 .to_string_lossy()
-                .starts_with(".networkrepacker-restore-")
+                .starts_with(".repackstream-restore-")
         })
         .expect("journal")
         .path();
