@@ -13,6 +13,16 @@ NetworkRepacker is a small Windows desktop app that makes it easy to distribute 
 
 **Share:** add your S3 storage under **Connections**, pick a folder in **Export**, then copy the link when the upload is done.
 
+<p>
+  <img src="docs/screenshots/export.png" alt="Export page with an S3 connection and a source folder" width="640">
+</p>
+<p>
+  <img src="docs/screenshots/upload-progress.png" alt="Upload in progress with throughput and compression savings" width="640">
+</p>
+<p>
+  <img src="docs/screenshots/export-done.png" alt="Finished export with the public restore link" width="640">
+</p>
+
 **Receive:** paste the link in **Restore** and choose a new destination folder.
 
 Both transfers can be interrupted and resumed later.
