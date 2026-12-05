@@ -750,6 +750,14 @@ impl App {
                     widgets::nav_pill(ui, rect);
                 }
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add_space(14.0);
+                        ui.label(
+                            egui::RichText::new(concat!("Version ", env!("CARGO_PKG_VERSION")))
+                                .size(11.0)
+                                .color(p.text_disabled),
+                        );
+                    });
                     let language = self.settings.language;
                     if widgets::nav_item(ui, icon::LANGUAGE, language.label(), false, None)
                         .on_hover_text(tr!(
