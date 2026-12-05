@@ -264,9 +264,7 @@ pub fn folder_field(
     let p = palette(ui.ctx());
     let title = ui.label(RichText::new(label).size(13.0).color(p.text));
     ui.add_space(-size::XS);
-    ui.horizontal(|ui| {
-        let width = ui.available_width() - size::CONTROL_HEIGHT - size::S - 92.0;
-        edit(ui, value, hint, false, width.max(80.0)).labelled_by(title.id);
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         if button(ui, Kind::Standard, Some(icon::FOLDER_OPEN), "Parcourir")
             .on_hover_text("Choisir un dossier")
             .clicked()
@@ -274,6 +272,8 @@ pub fn folder_field(
         {
             *value = path;
         }
+        let width = ui.available_width();
+        edit(ui, value, hint, false, width).labelled_by(title.id);
     });
     ui.add_space(size::XS);
 }

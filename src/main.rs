@@ -328,8 +328,7 @@ impl App {
         self.confirm_restore_cancel = false;
         self.message = if export {
             format!(
-                "Préparation de l’export…
-État de reprise : {}",
+                "Préparation de l’export…\nÉtat de reprise : {}",
                 Path::new(settings.source.trim())
                     .join(EXPORT_STATE_DIRECTORY)
                     .display()
@@ -646,17 +645,11 @@ impl App {
                     let can_save =
                         !self.running() && self.config_path.is_some() && !self.config_blocked;
                     ui.add_enabled_ui(can_save, |ui| {
-                        if widgets::nav_item(
-                            ui,
-                            icon::SAVE,
-                            "Enregistrer la configuration",
-                            false,
-                            None,
-                        )
-                        .on_hover_text(
-                            "Enregistre les réglages et les connexions à côté de l’exécutable",
-                        )
-                        .clicked()
+                        if widgets::nav_item(ui, icon::SAVE, "Enregistrer", false, None)
+                            .on_hover_text(
+                                "Enregistre les réglages et les connexions à côté de l’exécutable",
+                            )
+                            .clicked()
                         {
                             self.save_configuration();
                         }
@@ -713,7 +706,7 @@ impl App {
                     self.go(Page::Connections);
                 }
             } else {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     self.connection_selector(ui, "export-s3-connection");
                     if button(
                         ui,
@@ -777,7 +770,7 @@ impl App {
         });
         ui.add_space(size::XS);
         let ready = self.selected_connection.is_some() && !self.settings.source.trim().is_empty();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled_ui(ready, |ui| {
                     button(ui, Kind::Accent, Some(icon::UPLOAD), "Exporter / reprendre")
@@ -843,7 +836,7 @@ impl App {
         ui.add_space(size::XS);
         let ready = !self.settings.manifest_url.trim().is_empty()
             && !self.settings.destination.trim().is_empty();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled_ui(ready, |ui| {
                     button(
@@ -878,7 +871,7 @@ impl App {
             info_bar(ui, Severity::Warning, "Configuration", status);
             ui.add_space(size::M);
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if button(ui, Kind::Accent, Some(icon::ADD), "Nouvelle connexion").clicked() {
                 self.connection_draft = Some((None, S3Connection::default()));
                 self.connection_error = None;
@@ -929,7 +922,7 @@ impl App {
         let mut action = None;
         for (index, connection) in self.connections.iter().enumerate() {
             let selected = self.selected_connection == Some(index);
-            let response = widgets::card_frame(p)
+            widgets::card_frame(p)
                 .inner_margin(egui::Margin::symmetric(16, 12))
                 .stroke(egui::Stroke::new(
                     1.0,
@@ -941,44 +934,55 @@ impl App {
                 ))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        let (rect, _) =
-                            ui.allocate_exact_size(egui::Vec2::splat(36.0), egui::Sense::hover());
-                        ui.painter()
-                            .rect_filled(rect, egui::CornerRadius::same(6), p.accent_soft);
-                        ui.painter().text(
-                            rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            icon::SERVER,
-                            theme::icon_font(17.0),
-                            p.accent,
-                        );
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 0.0;
-                            ui.label(
-                                egui::RichText::new(&connection.target.name)
-                                    .font(semibold(14.5))
-                                    .color(p.text),
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if widgets::icon_button(ui, icon::DELETE, "Supprimer…").clicked() {
+                            action = Some((index, 2));
+                        }
+                        if widgets::icon_button(ui, icon::EDIT, "Modifier").clicked() {
+                            action = Some((index, 1));
+                        }
+                        if selected {
+                            widgets::pill(ui, "Sélectionnée", p.accent, p.accent_soft);
+                        } else if button(ui, Kind::Subtle, None, "Utiliser").clicked() {
+                            action = Some((index, 0));
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            let (rect, _) = ui
+                                .allocate_exact_size(egui::Vec2::splat(36.0), egui::Sense::hover());
+                            ui.painter().rect_filled(
+                                rect,
+                                egui::CornerRadius::same(6),
+                                p.accent_soft,
                             );
-                            caption(ui, connection_summary(connection));
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if widgets::icon_button(ui, icon::DELETE, "Supprimer…").clicked() {
-                                action = Some((index, 2));
-                            }
-                            if widgets::icon_button(ui, icon::EDIT, "Modifier").clicked() {
-                                action = Some((index, 1));
-                            }
-                            if selected {
-                                widgets::pill(ui, "Sélectionnée", p.accent, p.accent_soft);
-                            } else if button(ui, Kind::Subtle, None, "Utiliser").clicked() {
-                                action = Some((index, 0));
-                            }
+                            ui.painter().text(
+                                rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                icon::SERVER,
+                                theme::icon_font(17.0),
+                                p.accent,
+                            );
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&connection.target.name)
+                                            .font(semibold(14.5))
+                                            .color(p.text),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(connection_summary(connection))
+                                            .size(12.5)
+                                            .color(p.text_secondary),
+                                    )
+                                    .truncate(),
+                                );
+                            });
                         });
                     });
-                })
-                .response;
-            let _ = response;
+                });
             ui.add_space(size::S);
         }
         match action {
@@ -1304,18 +1308,10 @@ impl App {
                         "Accès public non vérifié : contrôlez les droits du bucket avant de partager."
                     },
                 );
-                ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let copied = self
                         .copied_at
                         .is_some_and(|at| at.elapsed() < Duration::from_secs(2));
-                    let mut shown = url.as_str();
-                    ui.add(
-                        egui::TextEdit::singleline(&mut shown)
-                            .desired_width(ui.available_width() - 170.0)
-                            .min_size(egui::vec2(0.0, size::CONTROL_HEIGHT))
-                            .margin(egui::Margin::symmetric(10, 7))
-                            .vertical_align(egui::Align::Center),
-                    );
                     let (glyph, label) = if copied {
                         (icon::CHECK, "Copié")
                     } else if verified {
@@ -1329,6 +1325,14 @@ impl App {
                         self.toasts
                             .push(Severity::Success, "Lien copié dans le presse-papiers.");
                     }
+                    let mut shown = url.as_str();
+                    ui.add(
+                        egui::TextEdit::singleline(&mut shown)
+                            .desired_width(ui.available_width())
+                            .min_size(egui::vec2(0.0, size::CONTROL_HEIGHT))
+                            .margin(egui::Margin::symmetric(10, 7))
+                            .vertical_align(egui::Align::Center),
+                    );
                     if copied {
                         ui.ctx().request_repaint_after(Duration::from_millis(250));
                     }
@@ -1359,7 +1363,12 @@ impl App {
             StepState::Running => p.accent,
         };
         card(ui, |ui| {
-            ui.horizontal(|ui| {
+            let layout = if ui.available_width() < 480.0 {
+                egui::Layout::top_down(egui::Align::Min)
+            } else {
+                egui::Layout::left_to_right(egui::Align::Min)
+            };
+            ui.with_layout(layout, |ui| {
                 let center = shown.map_or_else(
                     || "…".to_owned(),
                     |f| format!("{:.0} %", (f * 100.0).floor()),
@@ -1502,17 +1511,19 @@ impl App {
                 card(ui, |ui| {
                     let peak = self.samples.iter().copied().fold(0.0_f32, f32::max);
                     let current = self.samples.back().copied().unwrap_or(0.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(
                             egui::RichText::new("Débit utile instantané")
                                 .font(semibold(14.5))
                                 .color(p.text),
                         );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            caption(ui, format!("actuel {current:.1} Mo/s · pic {peak:.1} Mo/s"));
-                        });
                     });
-                    caption(ui, "60 dernières secondes, lissé");
+                    caption(
+                        ui,
+                        format!(
+                            "60 dernières secondes, lissé · actuel {current:.1} Mo/s · pic {peak:.1} Mo/s"
+                        ),
+                    );
                     ui.add_space(size::S);
                     let samples: Vec<f32> = self.samples.iter().copied().collect();
                     widgets::sparkline(ui, &samples, SAMPLE_CAPACITY, 110.0, ring_color);
@@ -1529,7 +1540,7 @@ impl App {
             return;
         };
         ui.ctx().request_repaint_after(Duration::from_millis(250));
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             match state {
                 RestoreState::Running => {
                     if button(ui, Kind::Standard, Some(icon::PAUSE), "Pause").clicked() {

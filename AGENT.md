@@ -2,7 +2,7 @@
 
 ## Démarrage
 
-Dépôt : `E:\Code\NetworkRepacker` sur Windows (ROBLOX). Application **GUI uniquement**, Rust (édition 2024) + egui, look simple Windows 10. Commence par `git status --short` et `git log -5 --oneline`, puis lis uniquement les fonctions utiles au prochain lot. Ce document est un point de reprise, pas une autorisation à traiter tous les chantiers. **README.md et SPECIFICATION.md sont partiellement périmés** : leurs mentions du profil AWS, d’AppData, du sous-préfixe UUID et des lots fixes ne décrivent pas la GUI actuelle.
+Dépôt : `E:\Code\NetworkRepacker` sur Windows (ROBLOX). Application **GUI uniquement**, Rust (édition 2024) + egui, style Fluent proche de Windows 11 (`src/theme.rs` : palettes claire/sombre, Segoe UI et Segoe Fluent Icons lus depuis `C:\Windows\Fonts`, rien d’embarqué ; `src/widgets.rs` : composants). Commence par `git status --short` et `git log -5 --oneline`, puis lis uniquement les fonctions utiles au prochain lot. Ce document est un point de reprise, pas une autorisation à traiter tous les chantiers. **README.md et SPECIFICATION.md sont partiellement périmés** : leurs mentions du profil AWS, d’AppData, du sous-préfixe UUID et des lots fixes ne décrivent pas la GUI actuelle.
 
 ## Produit et contraintes
 
@@ -32,8 +32,8 @@ Dépôt : `E:\Code\NetworkRepacker` sur Windows (ROBLOX). Application **GUI uniq
 
 ## Carte du code et méthode de travail
 
-- `src/main.rs` : GUI et événements ; `src/s3_config.rs` : connexions, JSON, DPAPI.
+- `src/main.rs` : GUI (barre latérale, pages Exporter/Restaurer/Transferts/Connexions, fenêtres modales, notifications) et événements ; `src/theme.rs`, `src/widgets.rs` : design ; `src/s3_config.rs` : connexions, JSON, DPAPI.
 - `src/transport.rs` : S3 SigV4, collision/préfixe, export et DL HTTPS ; `src/lib.rs` : inventaire, encodage, noyau ; `src/format.rs` : manifeste et validation ; `src/resume.rs` : reprise/staging/verrous ; `src/windows.rs` : garde-fous du système de fichiers.
 - Lots petits et commits locaux ciblés, **pas de push** sans demande. Vérifier `git diff --check` et le statut ; ne pas embarquer les changements de l’utilisateur. Garder le code publiable sur GitHub ; mise à jour README à prévoir, pas de CI imposée maintenant.
-- Budget de quota et de disque serré. Pas de réaudit au début de chaque lot, pas de grand benchmark ni de suite autonome par défaut. Regrouper les commandes et utiliser **le même dossier Cargo**. PowerShell, depuis le dépôt : `cargo build --release --target-dir target/restore-stream`. Binaire : `target\restore-stream\release\NetworkRepacker.exe`. S’il est ouvert, ne pas tuer le processus ni lancer un second arbre de build ; demander de le fermer. Le propriétaire fait les essais manuels.
+- Budget de quota et de disque serré. Pas de réaudit au début de chaque lot, pas de grand benchmark ni de suite autonome par défaut. Regrouper les commandes et utiliser **le même dossier Cargo**. PowerShell, depuis le dépôt : `cargo build --release` (l’ancien `target/restore-stream` n’existe plus). Binaire : `target\release\NetworkRepacker.exe`. S’il est ouvert, ne pas tuer le processus ni lancer un second arbre de build ; demander de le fermer. Le propriétaire fait les essais manuels.
 - Premier lot raisonnable : confirmer le gestionnaire dans la GUI avec le build release déjà compilé. Pour le prochain lot fonctionnel, ne reprendre que l’UL rapide, sans refonte de l’UI/DL ni réglages de concurrence non demandés.
