@@ -1,11 +1,11 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod folder_picker;
+mod s3_config;
 
 use std::{
     cell::Cell,
-    fs,
-    io::{self, Write},
+    io,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -15,8 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use aws_config::profile::ProfileFileCredentialsProvider;
-use aws_credential_types::provider::ProvideCredentials;
+use aws_credential_types::Credentials;
 use eframe::egui;
 use network_repacker::{
     DEFAULT_BLOCK_SIZE,
@@ -25,6 +24,7 @@ use network_repacker::{
         restore_https_with_phases, verify_public_access,
     },
 };
+use s3_config::S3Keys;
 use serde::{Deserialize, Serialize};
 
 #[derive(Default, PartialEq)]
@@ -39,7 +39,6 @@ enum Page {
 #[serde(default)]
 struct Settings {
     source: String,
-    profile: String,
     endpoint: String,
     bucket: String,
     region: String,
@@ -53,7 +52,6 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             source: String::new(),
-            profile: "default".into(),
             endpoint: String::new(),
             bucket: String::new(),
             region: "us-east-1".into(),
@@ -140,8 +138,12 @@ impl TransferMean {
 
 struct App {
     page: Page,
-    root: PathBuf,
+    config_path: Option<PathBuf>,
+    config_snapshot: Option<Vec<u8>>,
+    config_blocked: bool,
+    config_status: Option<String>,
     settings: Settings,
+    keys: S3Keys,
     receiver: Option<Receiver<Event>>,
     message: String,
     progress: Option<(usize, usize, &'static str)>,
@@ -154,15 +156,35 @@ struct App {
 }
 
 impl App {
-    fn new(root: PathBuf) -> Self {
-        let settings = fs::read(root.join("settings.json"))
-            .ok()
-            .and_then(|data| serde_json::from_slice(&data).ok())
-            .unwrap_or_default();
+    fn new(path: io::Result<PathBuf>) -> Self {
+        let mut config_status = None;
+        let config_path = path
+            .map_err(|error| {
+                config_status = Some(format!(
+                    "Emplacement de la configuration indisponible : {error}"
+                ));
+            })
+            .ok();
+        let mut config_blocked = false;
+        let (settings, keys, config_snapshot) = match config_path.as_deref().map(s3_config::load) {
+            Some(Ok(Some((settings, keys, snapshot)))) => (settings, keys, Some(snapshot)),
+            Some(Err(error)) => {
+                config_blocked = true;
+                config_status = Some(format!(
+                    "Configuration illisible, fichier conservé : {error}. La saisie en mémoire reste disponible."
+                ));
+                (Settings::default(), S3Keys::default(), None)
+            }
+            _ => (Settings::default(), S3Keys::default(), None),
+        };
         Self {
             page: Page::default(),
-            root,
+            config_path,
+            config_snapshot,
+            config_blocked,
+            config_status,
             settings,
+            keys,
             receiver: None,
             message: String::new(),
             progress: None,
@@ -175,9 +197,36 @@ impl App {
         }
     }
 
+    fn save_configuration(&mut self) {
+        let Some(path) = self.config_path.as_deref() else {
+            return;
+        };
+        if self.config_blocked {
+            return;
+        }
+        match s3_config::save(
+            path,
+            &self.settings,
+            &self.keys,
+            self.config_snapshot.as_deref(),
+        ) {
+            Ok(bytes) => {
+                self.config_snapshot = Some(bytes);
+                self.config_status =
+                    Some(format!("Configuration enregistrée : {}", path.display()));
+            }
+            Err(error) => {
+                self.config_status = Some(format!(
+                    "Enregistrement impossible : {error}. La saisie reste en mémoire."
+                ));
+            }
+        }
+    }
+
     fn launch(&mut self, ctx: &egui::Context, export: bool) {
         let settings = self.settings.clone();
-        let root = self.root.clone();
+        let config_path = self.config_path.clone();
+        let keys = export.then(|| self.keys.clone());
         let ctx = ctx.clone();
         let (sender, receiver) = mpsc::channel();
         self.receiver = Some(receiver);
@@ -207,9 +256,14 @@ impl App {
             };
             let task = || -> io::Result<Event> {
                 check_urls(&settings)?;
-                save_settings(&root, &settings)?;
-                if export {
-                    export_folder(&settings, &sender, &ctx)
+                if let Some(keys) = keys {
+                    if let Some(path) = config_path.as_deref() {
+                        s3_config::reject_config_in_source(
+                            Path::new(settings.source.trim()),
+                            path,
+                        )?;
+                    }
+                    export_folder(&settings, keys, &sender, &ctx)
                 } else {
                     let written = Cell::new(0_u64);
                     let baseline = Cell::new(None);
@@ -392,7 +446,9 @@ impl App {
     fn export(&mut self, ui: &mut egui::Ui) {
         ui.heading("Exporter un dossier");
         directory_field(ui, "Dossier source", &mut self.settings.source, false);
-        field(ui, "Nom du profil AWS local", &mut self.settings.profile);
+        field(ui, "Access key ID S3", &mut self.keys.id);
+        secret_field(ui, "Clé secrète S3", &mut self.keys.secret);
+        secret_field(ui, "Jeton de session S3 (facultatif)", &mut self.keys.token);
         field(ui, "Endpoint S3 (HTTPS)", &mut self.settings.endpoint);
         field(ui, "Bucket", &mut self.settings.bucket);
         field(ui, "Région", &mut self.settings.region);
@@ -448,6 +504,15 @@ impl eframe::App for App {
                     }
                 });
                 ui.separator();
+                if ui.add_enabled(
+                    self.receiver.is_none() && self.config_path.is_some() && !self.config_blocked,
+                    egui::Button::new("Enregistrer la configuration"),
+                ).clicked() {
+                    self.save_configuration();
+                }
+                if let Some(status) = &self.config_status {
+                    ui.label(status);
+                }
                 if self.receiver.is_some() {
                     ui.spinner();
                 }
@@ -583,6 +648,17 @@ fn field(ui: &mut egui::Ui, title: &str, value: &mut String) {
     ui.add_space(4.0);
 }
 
+fn secret_field(ui: &mut egui::Ui, title: &str, value: &mut String) {
+    let label = ui.label(title);
+    ui.add(
+        egui::TextEdit::singleline(value)
+            .password(true)
+            .desired_width(f32::INFINITY),
+    )
+    .labelled_by(label.id);
+    ui.add_space(4.0);
+}
+
 fn directory_field(ui: &mut egui::Ui, title: &str, value: &mut String, parent: bool) {
     field(ui, title, value);
     let button = if parent {
@@ -604,29 +680,30 @@ fn directory_field(ui: &mut egui::Ui, title: &str, value: &mut String, parent: b
     ui.add_space(4.0);
 }
 
-fn save_settings(root: &Path, settings: &Settings) -> io::Result<()> {
-    fs::create_dir_all(root)?;
-    let mut temp = tempfile::NamedTempFile::new_in(root)?;
-    temp.write_all(&serde_json::to_vec(settings)?)?;
-    temp.as_file().sync_all()?;
-    temp.persist(root.join("settings.json"))
-        .map_err(|error| error.error)?;
-    Ok(())
-}
-
-fn export_folder(s: &Settings, sender: &Sender<Event>, ctx: &egui::Context) -> io::Result<Event> {
+fn export_folder(
+    s: &Settings,
+    keys: S3Keys,
+    sender: &Sender<Event>,
+    ctx: &egui::Context,
+) -> io::Result<Event> {
     let endpoint = s.endpoint.trim();
     let bucket = s.bucket.trim();
     let source = s.source.trim();
     let prefix = s.prefix.trim();
-    let profile = s.profile.trim();
     let region = s.region.trim();
-    if [endpoint, bucket, source, profile, region]
-        .iter()
-        .any(|value| value.is_empty())
+    if [
+        endpoint,
+        bucket,
+        source,
+        region,
+        keys.id.trim(),
+        keys.secret.trim(),
+    ]
+    .iter()
+    .any(|value| value.is_empty())
     {
         return Err(io::Error::other(
-            "Renseignez le dossier, le profil, l’endpoint, le bucket et la région.",
+            "Renseignez le dossier, les clés S3, l’endpoint, le bucket et la région.",
         ));
     }
     let public = if s.public_base.trim().is_empty() {
@@ -647,14 +724,13 @@ fn export_folder(s: &Settings, sender: &Sender<Event>, ctx: &egui::Context) -> i
             "Saisissez une URL de base HTTPS sans identifiants, paramètres ni fragment.",
         ));
     }
-    let runtime = tokio::runtime::Runtime::new()?;
-    let provider = ProfileFileCredentialsProvider::builder()
-        .profile_name(profile)
-        .build();
-    let credentials = runtime
-        .block_on(provider.provide_credentials())
-        .map_err(|_| io::Error::other("Impossible de charger le profil AWS local indiqué."))?;
-    drop(runtime);
+    let credentials = Credentials::new(
+        keys.id.trim().to_owned(),
+        keys.secret,
+        (!keys.token.is_empty()).then_some(keys.token),
+        None,
+        "NetworkRepacker",
+    );
     let upload = S3Upload::new(endpoint, bucket, region, credentials)?;
     let status = |message: String| {
         let _ = sender.send(Event::Status(message));
@@ -708,11 +784,6 @@ fn export_folder(s: &Settings, sender: &Sender<Event>, ctx: &egui::Context) -> i
 }
 
 fn main() -> eframe::Result {
-    let root = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_default()
-        .join("NetworkRepacker");
     eframe::run_native(
         "NetworkRepacker",
         eframe::NativeOptions {
@@ -723,7 +794,7 @@ fn main() -> eframe::Result {
         },
         Box::new(|cc| {
             cc.egui_ctx.set_visuals(egui::Visuals::light());
-            Ok(Box::new(App::new(root)))
+            Ok(Box::new(App::new(s3_config::beside_executable())))
         }),
     )
 }
@@ -757,6 +828,7 @@ fn check_urls(settings: &Settings) -> io::Result<()> {
 #[cfg(test)]
 mod smoke {
     use super::*;
+    use std::fs;
     use std::time::{Duration, Instant};
 
     fn run(app: &mut App, export: bool) -> io::Result<()> {
@@ -776,7 +848,7 @@ mod smoke {
     }
 
     #[test]
-    #[ignore = "Requires an authorized S3 profile, endpoint and bucket"]
+    #[ignore = "Requires authorized S3 credentials, endpoint and bucket"]
     fn application_round_trip() -> io::Result<()> {
         let temp = tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target"))?;
         let src = temp.path().join("source");
@@ -789,11 +861,13 @@ mod smoke {
             std::env::var(format!("NETWORKREPACKER_TEST_S3_{name}"))
                 .map_err(|_| io::Error::other("Paramètre de smoke S3 absent"))
         };
-        let state = temp.path().join("application");
-        let mut app = App::new(state.clone());
+        let state = temp.path().join(s3_config::FILE_NAME);
+        let mut app = App::new(Ok(state.clone()));
         app.settings.source = src.to_string_lossy().into_owned();
         app.settings.destination = dst.to_string_lossy().into_owned();
-        app.settings.profile = setting("PROFILE")?;
+        app.keys.id = setting("ACCESS_KEY_ID")?;
+        app.keys.secret = setting("SECRET_ACCESS_KEY")?;
+        app.keys.token = setting("SESSION_TOKEN").unwrap_or_default();
         app.settings.endpoint = setting("ENDPOINT")?;
         app.settings.bucket = setting("BUCKET")?;
         app.settings.region = setting("REGION")?;
@@ -805,8 +879,9 @@ mod smoke {
             .take()
             .ok_or_else(|| io::Error::other("Lien absent"))?;
         eprintln!("Lien de smoke : {url}. Vérification publique : {verified}.");
-        let mut relaunched = App::new(state);
-        assert_eq!(relaunched.settings.profile, app.settings.profile);
+        app.save_configuration();
+        let mut relaunched = App::new(Ok(state));
+        assert!(relaunched.keys.id == app.keys.id && relaunched.keys.secret == app.keys.secret);
         assert_eq!(relaunched.settings.source, app.settings.source);
         relaunched.settings.manifest_url = url;
         run(&mut relaunched, false)?;

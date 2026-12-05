@@ -1871,6 +1871,7 @@ dependencies = [
  "aws-config",
  "aws-credential-types",
  "aws-sigv4",
+ "base64 0.22.1",
  "eframe",
  "http",
  "reqwest",
