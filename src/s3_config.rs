@@ -32,14 +32,98 @@ pub struct S3Keys {
     pub token: String,
 }
 
+#[derive(Clone, Default)]
+pub struct S3Connection {
+    pub target: ConnectionTarget,
+    pub keys: S3Keys,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ConnectionTarget {
+    pub name: String,
+    pub endpoint: String,
+    pub bucket: String,
+    pub region: String,
+    pub public_base: String,
+}
+
+impl Default for ConnectionTarget {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            endpoint: String::new(),
+            bucket: String::new(),
+            region: "us-east-1".into(),
+            public_base: String::new(),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Stored {
     version: u32,
     settings: Settings,
+    connections: Vec<StoredConnection>,
+    selected: Option<usize>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredConnection {
+    target: ConnectionTarget,
     access_key_id: String,
     secret_dpapi: Option<String>,
     token_dpapi: Option<String>,
+}
+
+impl StoredConnection {
+    fn decrypt(self) -> io::Result<S3Connection> {
+        Ok(S3Connection {
+            target: self.target,
+            keys: S3Keys {
+                id: self.access_key_id,
+                secret: unprotect(self.secret_dpapi.as_deref())?,
+                token: unprotect(self.token_dpapi.as_deref())?,
+            },
+        })
+    }
+
+    fn encrypt(connection: &S3Connection) -> io::Result<Self> {
+        Ok(Self {
+            target: connection.target.clone(),
+            access_key_id: connection.keys.id.clone(),
+            secret_dpapi: protect(&connection.keys.secret)?,
+            token_dpapi: protect(&connection.keys.token)?,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct LegacySettings {
+    #[serde(flatten)]
+    preferences: Settings,
+    endpoint: String,
+    bucket: String,
+    region: String,
+    public_base: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyStored {
+    version: u32,
+    settings: LegacySettings,
+    access_key_id: String,
+    secret_dpapi: Option<String>,
+    token_dpapi: Option<String>,
+}
+
+pub struct Loaded {
+    pub settings: Settings,
+    pub connections: Vec<S3Connection>,
+    pub selected: Option<usize>,
+    pub snapshot: Vec<u8>,
 }
 
 pub fn beside_executable() -> io::Result<PathBuf> {
@@ -68,27 +152,68 @@ fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-pub fn load(path: &Path) -> io::Result<Option<(Settings, S3Keys, Vec<u8>)>> {
+pub fn load(path: &Path) -> io::Result<Option<Loaded>> {
     let Some(bytes) = read(path)? else {
         return Ok(None);
     };
-    let stored: Stored = serde_json::from_slice(&bytes)
-        .map_err(|_| io::Error::other("JSON de configuration invalide"))?;
-    if stored.version != 1 {
-        return Err(io::Error::other("Version de configuration inconnue"));
+    #[derive(Deserialize)]
+    struct Version {
+        version: u32,
     }
-    let keys = S3Keys {
-        id: stored.access_key_id,
-        secret: unprotect(stored.secret_dpapi.as_deref())?,
-        token: unprotect(stored.token_dpapi.as_deref())?,
+    let invalid = |_| io::Error::other("JSON de configuration invalide");
+    let version = serde_json::from_slice::<Version>(&bytes)
+        .map_err(invalid)?
+        .version;
+    let (settings, connections, selected) = match version {
+        1 => {
+            let old: LegacyStored = serde_json::from_slice(&bytes).map_err(invalid)?;
+            debug_assert_eq!(old.version, version);
+            let legacy = old.settings;
+            let connection = StoredConnection {
+                target: ConnectionTarget {
+                    name: "Par défaut".into(),
+                    endpoint: legacy.endpoint,
+                    bucket: legacy.bucket,
+                    region: legacy.region,
+                    public_base: legacy.public_base,
+                },
+                access_key_id: old.access_key_id,
+                secret_dpapi: old.secret_dpapi,
+                token_dpapi: old.token_dpapi,
+            }
+            .decrypt()?;
+            (legacy.preferences, vec![connection], Some(0))
+        }
+        2 => {
+            let stored: Stored = serde_json::from_slice(&bytes).map_err(invalid)?;
+            let connections = stored
+                .connections
+                .into_iter()
+                .map(StoredConnection::decrypt)
+                .collect::<io::Result<Vec<_>>>()?;
+            if stored
+                .selected
+                .is_some_and(|index| index >= connections.len())
+            {
+                return Err(io::Error::other("Connexion sélectionnée introuvable"));
+            }
+            (stored.settings, connections, stored.selected)
+        }
+        _ => return Err(io::Error::other("Version de configuration inconnue")),
     };
-    Ok(Some((stored.settings, keys, bytes)))
+    Ok(Some(Loaded {
+        settings,
+        connections,
+        selected,
+        snapshot: bytes,
+    }))
 }
 
 pub fn save(
     path: &Path,
     settings: &Settings,
-    keys: &S3Keys,
+    connections: &[S3Connection],
+    selected: Option<usize>,
     previous: Option<&[u8]>,
 ) -> io::Result<Vec<u8>> {
     let current = read(path)?;
@@ -98,11 +223,13 @@ pub fn save(
         ));
     }
     let stored = Stored {
-        version: 1,
+        version: 2,
         settings: settings.clone(),
-        access_key_id: keys.id.clone(),
-        secret_dpapi: protect(&keys.secret)?,
-        token_dpapi: protect(&keys.token)?,
+        connections: connections
+            .iter()
+            .map(StoredConnection::encrypt)
+            .collect::<io::Result<_>>()?,
+        selected,
     };
     let bytes = serde_json::to_vec_pretty(&stored)?;
     if bytes.len() as u64 > MAX_FILE_SIZE {

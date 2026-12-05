@@ -24,7 +24,7 @@ use network_repacker::{
         restore_https_with_phases, verify_public_access,
     },
 };
-use s3_config::S3Keys;
+use s3_config::S3Connection;
 use serde::{Deserialize, Serialize};
 
 #[derive(Default, PartialEq)]
@@ -35,32 +35,13 @@ enum Page {
     Transfers,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Settings {
     source: String,
-    endpoint: String,
-    bucket: String,
-    region: String,
     prefix: String,
-    public_base: String,
     manifest_url: String,
     destination: String,
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            source: String::new(),
-            endpoint: String::new(),
-            bucket: String::new(),
-            region: "us-east-1".into(),
-            prefix: String::new(),
-            public_base: String::new(),
-            manifest_url: String::new(),
-            destination: String::new(),
-        }
-    }
 }
 
 enum Event {
@@ -143,7 +124,12 @@ struct App {
     config_blocked: bool,
     config_status: Option<String>,
     settings: Settings,
-    keys: S3Keys,
+    connections: Vec<S3Connection>,
+    selected_connection: Option<usize>,
+    manage_connections: bool,
+    connection_draft: Option<(Option<usize>, S3Connection)>,
+    confirm_delete_connection: Option<usize>,
+    connection_error: Option<String>,
     receiver: Option<Receiver<Event>>,
     message: String,
     progress: Option<(usize, usize, &'static str)>,
@@ -166,16 +152,24 @@ impl App {
             })
             .ok();
         let mut config_blocked = false;
-        let (settings, keys, config_snapshot) = match config_path.as_deref().map(s3_config::load) {
-            Some(Ok(Some((settings, keys, snapshot)))) => (settings, keys, Some(snapshot)),
+        let (settings, connections, selected_connection, config_snapshot) = match config_path
+            .as_deref()
+            .map(s3_config::load)
+        {
+            Some(Ok(Some(loaded))) => (
+                loaded.settings,
+                loaded.connections,
+                loaded.selected,
+                Some(loaded.snapshot),
+            ),
             Some(Err(error)) => {
                 config_blocked = true;
                 config_status = Some(format!(
                     "Configuration illisible, fichier conservé : {error}. La saisie en mémoire reste disponible."
                 ));
-                (Settings::default(), S3Keys::default(), None)
+                (Settings::default(), Vec::new(), None, None)
             }
-            _ => (Settings::default(), S3Keys::default(), None),
+            _ => (Settings::default(), Vec::new(), None, None),
         };
         Self {
             page: Page::default(),
@@ -184,7 +178,12 @@ impl App {
             config_blocked,
             config_status,
             settings,
-            keys,
+            connections,
+            selected_connection,
+            manage_connections: false,
+            connection_draft: None,
+            confirm_delete_connection: None,
+            connection_error: None,
             receiver: None,
             message: String::new(),
             progress: None,
@@ -207,7 +206,8 @@ impl App {
         match s3_config::save(
             path,
             &self.settings,
-            &self.keys,
+            &self.connections,
+            self.selected_connection,
             self.config_snapshot.as_deref(),
         ) {
             Ok(bytes) => {
@@ -226,7 +226,18 @@ impl App {
     fn launch(&mut self, ctx: &egui::Context, export: bool) {
         let settings = self.settings.clone();
         let config_path = self.config_path.clone();
-        let keys = export.then(|| self.keys.clone());
+        let connection = if export {
+            let Some(connection) = self
+                .selected_connection
+                .and_then(|index| self.connections.get(index))
+            else {
+                self.message = "Sélectionnez une connexion S3 pour exporter.".into();
+                return;
+            };
+            Some(connection.clone())
+        } else {
+            None
+        };
         let ctx = ctx.clone();
         let (sender, receiver) = mpsc::channel();
         self.receiver = Some(receiver);
@@ -255,16 +266,16 @@ impl App {
                 ctx.request_repaint();
             };
             let task = || -> io::Result<Event> {
-                check_urls(&settings)?;
-                if let Some(keys) = keys {
+                if let Some(connection) = connection {
                     if let Some(path) = config_path.as_deref() {
                         s3_config::reject_config_in_source(
                             Path::new(settings.source.trim()),
                             path,
                         )?;
                     }
-                    export_folder(&settings, keys, &sender, &ctx)
+                    export_folder(&settings, connection, &sender, &ctx)
                 } else {
+                    check_https_url(&settings.manifest_url)?;
                     let written = Cell::new(0_u64);
                     let baseline = Cell::new(None);
                     let confirmed = Cell::new((0, 0));
@@ -445,24 +456,140 @@ impl App {
 
     fn export(&mut self, ui: &mut egui::Ui) {
         ui.heading("Exporter un dossier");
+        self.connection_selector(ui, "export-s3-connection");
+        if ui.button("Gérer les connexions…").clicked() {
+            self.manage_connections = true;
+        }
         directory_field(ui, "Dossier source", &mut self.settings.source, false);
-        field(ui, "Access key ID S3", &mut self.keys.id);
-        secret_field(ui, "Clé secrète S3", &mut self.keys.secret);
-        secret_field(ui, "Jeton de session S3 (facultatif)", &mut self.keys.token);
-        field(ui, "Endpoint S3 (HTTPS)", &mut self.settings.endpoint);
-        field(ui, "Bucket", &mut self.settings.bucket);
-        field(ui, "Région", &mut self.settings.region);
         field(ui, "Préfixe S3 (facultatif)", &mut self.settings.prefix);
-        field(
-            ui,
-            "URL publique de base du bucket (facultatif)",
-            &mut self.settings.public_base,
-        );
         ui.horizontal(|ui| {
-            if ui.button("Exporter / reprendre").clicked() {
+            if ui
+                .add_enabled(
+                    self.selected_connection.is_some() && !self.manage_connections,
+                    egui::Button::new("Exporter / reprendre"),
+                )
+                .clicked()
+            {
                 self.launch(ui.ctx(), true);
             }
         });
+    }
+
+    fn connection_selector(&mut self, ui: &mut egui::Ui, id: &str) {
+        let name = self
+            .selected_connection
+            .and_then(|index| self.connections.get(index))
+            .map_or("Aucune connexion", |connection| {
+                connection.target.name.as_str()
+            });
+        egui::ComboBox::from_id_salt(id)
+            .selected_text(name)
+            .show_ui(ui, |ui| {
+                for (index, connection) in self.connections.iter().enumerate() {
+                    ui.selectable_value(
+                        &mut self.selected_connection,
+                        Some(index),
+                        &connection.target.name,
+                    );
+                }
+            });
+    }
+
+    fn connection_window(&mut self, ctx: &egui::Context) {
+        if !self.manage_connections {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Connexions S3").open(&mut open).vscroll(true).show(ctx, |ui| {
+            ui.add_enabled_ui(self.receiver.is_none(), |ui| {
+                if let Some(index) = self.confirm_delete_connection {
+                    ui.label(format!("Supprimer la connexion « {} » ?", self.connections[index].target.name));
+                    ui.horizontal(|ui| {
+                        if ui.button("Confirmer la suppression").clicked() {
+                            self.connections.remove(index);
+                            self.selected_connection = if self.connections.is_empty() { None } else {
+                                Some(index.min(self.connections.len() - 1))
+                            };
+                            self.confirm_delete_connection = None;
+                        }
+                        if ui.button("Annuler").clicked() { self.confirm_delete_connection = None; }
+                    });
+                } else if let Some((index, connection)) = &mut self.connection_draft {
+                    field(ui, "Nom", &mut connection.target.name);
+                    field(ui, "Endpoint S3 (HTTPS)", &mut connection.target.endpoint);
+                    field(ui, "Bucket", &mut connection.target.bucket);
+                    field(ui, "Région", &mut connection.target.region);
+                    field(ui, "URL publique du bucket (facultative)", &mut connection.target.public_base);
+                    secret_field(ui, "Access Key ID", &mut connection.keys.id);
+                    secret_field(ui, "Secret Access Key", &mut connection.keys.secret);
+                    secret_field(ui, "Jeton de session (facultatif)", &mut connection.keys.token);
+                    let mut apply = false;
+                    let mut cancel = false;
+                    ui.horizontal(|ui| {
+                        apply = ui.button("Appliquer").clicked();
+                        cancel = ui.button("Annuler").clicked();
+                    });
+                    if apply {
+                        let name = connection.target.name.trim();
+                        let result = if name.is_empty() {
+                            Err(io::Error::other("Renseignez le nom de la connexion."))
+                        } else if self.connections.iter().enumerate().any(|(i, other)| {
+                            Some(i) != *index && other.target.name.eq_ignore_ascii_case(name)
+                        }) {
+                            Err(io::Error::other("Ce nom de connexion est déjà utilisé."))
+                        } else {
+                            validate_connection(connection)
+                        };
+                        match result {
+                            Ok(()) => {
+                                connection.target.name = name.to_owned();
+                                let (index, connection) = self.connection_draft.take().unwrap();
+                                let index = if let Some(index) = index {
+                                    self.connections[index] = connection;
+                                    index
+                                } else {
+                                    self.connections.push(connection);
+                                    self.connections.len() - 1
+                                };
+                                self.selected_connection = Some(index);
+                                self.connection_error = None;
+                            }
+                            Err(error) => self.connection_error = Some(error.to_string()),
+                        }
+                    } else if cancel {
+                        self.connection_draft = None;
+                        self.connection_error = None;
+                    }
+                    if let Some(error) = &self.connection_error { ui.label(error); }
+                } else {
+                    self.connection_selector(ui, "manage-s3-connection");
+                    ui.horizontal(|ui| {
+                        if ui.button("Nouvelle connexion").clicked() {
+                            self.connection_draft = Some((None, S3Connection::default()));
+                        }
+                        if let Some(index) = self.selected_connection {
+                            if ui.button("Modifier").clicked() {
+                                self.connection_draft = Some((Some(index), self.connections[index].clone()));
+                            }
+                            if ui.button("Supprimer…").clicked() { self.confirm_delete_connection = Some(index); }
+                        }
+                    });
+                    ui.separator();
+                    ui.label("Les changements restent en mémoire jusqu’à l’enregistrement de la configuration.");
+                    if ui.add_enabled(self.config_path.is_some() && !self.config_blocked,
+                        egui::Button::new("Enregistrer la configuration")).clicked() {
+                        self.save_configuration();
+                    }
+                    if let Some(status) = &self.config_status { ui.label(status); }
+                }
+            });
+        });
+        if !open {
+            self.manage_connections = false;
+            self.connection_draft = None;
+            self.confirm_delete_connection = None;
+            self.connection_error = None;
+        }
     }
 
     fn restore(&mut self, ui: &mut egui::Ui) {
@@ -487,6 +614,7 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll();
+        self.connection_window(ctx);
         egui::TopBottomPanel::top("navigation").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.page, Page::Export, "Exporter");
@@ -505,7 +633,7 @@ impl eframe::App for App {
                 });
                 ui.separator();
                 if ui.add_enabled(
-                    self.receiver.is_none() && self.config_path.is_some() && !self.config_blocked,
+                    self.receiver.is_none() && !self.manage_connections && self.config_path.is_some() && !self.config_blocked,
                     egui::Button::new("Enregistrer la configuration"),
                 ).clicked() {
                     self.save_configuration();
@@ -682,34 +810,25 @@ fn directory_field(ui: &mut egui::Ui, title: &str, value: &mut String, parent: b
 
 fn export_folder(
     s: &Settings,
-    keys: S3Keys,
+    connection: S3Connection,
     sender: &Sender<Event>,
     ctx: &egui::Context,
 ) -> io::Result<Event> {
-    let endpoint = s.endpoint.trim();
-    let bucket = s.bucket.trim();
+    validate_connection(&connection)?;
+    let target = connection.target;
+    let keys = connection.keys;
+    let endpoint = target.endpoint.trim();
+    let bucket = target.bucket.trim();
     let source = s.source.trim();
     let prefix = s.prefix.trim();
-    let region = s.region.trim();
-    if [
-        endpoint,
-        bucket,
-        source,
-        region,
-        keys.id.trim(),
-        keys.secret.trim(),
-    ]
-    .iter()
-    .any(|value| value.is_empty())
-    {
-        return Err(io::Error::other(
-            "Renseignez le dossier, les clés S3, l’endpoint, le bucket et la région.",
-        ));
+    let region = target.region.trim();
+    if source.is_empty() {
+        return Err(io::Error::other("Renseignez le dossier source."));
     }
-    let public = if s.public_base.trim().is_empty() {
+    let public = if target.public_base.trim().is_empty() {
         format!("{}/{bucket}", endpoint.trim_end_matches('/'))
     } else {
-        s.public_base.trim().trim_end_matches('/').to_owned()
+        target.public_base.trim().trim_end_matches('/').to_owned()
     };
     let resolved = reqwest::Url::parse(&public)
         .map_err(|_| io::Error::other("URL publique de base invalide"))?;
@@ -799,15 +918,27 @@ fn main() -> eframe::Result {
     )
 }
 
-fn check_urls(settings: &Settings) -> io::Result<()> {
-    for value in [
-        &settings.endpoint,
-        &settings.public_base,
-        &settings.manifest_url,
-    ] {
-        if value.trim().is_empty() {
-            continue;
-        }
+fn validate_connection(connection: &S3Connection) -> io::Result<()> {
+    if [
+        &connection.target.endpoint,
+        &connection.target.bucket,
+        &connection.target.region,
+        &connection.keys.id,
+        &connection.keys.secret,
+    ]
+    .iter()
+    .any(|value| value.trim().is_empty())
+    {
+        return Err(io::Error::other(
+            "Renseignez les clés S3, l’endpoint, le bucket et la région.",
+        ));
+    }
+    check_https_url(&connection.target.endpoint)?;
+    check_https_url(&connection.target.public_base)
+}
+
+fn check_https_url(value: &str) -> io::Result<()> {
+    if !value.trim().is_empty() {
         let url = reqwest::Url::parse(value.trim())
             .map_err(|_| io::Error::other("Une URL saisie est invalide."))?;
         if url.scheme() != "https"
@@ -865,12 +996,16 @@ mod smoke {
         let mut app = App::new(Ok(state.clone()));
         app.settings.source = src.to_string_lossy().into_owned();
         app.settings.destination = dst.to_string_lossy().into_owned();
-        app.keys.id = setting("ACCESS_KEY_ID")?;
-        app.keys.secret = setting("SECRET_ACCESS_KEY")?;
-        app.keys.token = setting("SESSION_TOKEN").unwrap_or_default();
-        app.settings.endpoint = setting("ENDPOINT")?;
-        app.settings.bucket = setting("BUCKET")?;
-        app.settings.region = setting("REGION")?;
+        let mut connection = S3Connection::default();
+        connection.target.name = "Smoke".into();
+        connection.keys.id = setting("ACCESS_KEY_ID")?;
+        connection.keys.secret = setting("SECRET_ACCESS_KEY")?;
+        connection.keys.token = setting("SESSION_TOKEN").unwrap_or_default();
+        connection.target.endpoint = setting("ENDPOINT")?;
+        connection.target.bucket = setting("BUCKET")?;
+        connection.target.region = setting("REGION")?;
+        app.connections.push(connection);
+        app.selected_connection = Some(0);
         app.settings.prefix = "networkrepacker-test".into();
         run(&mut app, true)?;
         eprintln!("{}", app.message);
@@ -881,7 +1016,10 @@ mod smoke {
         eprintln!("Lien de smoke : {url}. Vérification publique : {verified}.");
         app.save_configuration();
         let mut relaunched = App::new(Ok(state));
-        assert!(relaunched.keys.id == app.keys.id && relaunched.keys.secret == app.keys.secret);
+        assert!(
+            relaunched.connections[0].keys.id == app.connections[0].keys.id
+                && relaunched.connections[0].keys.secret == app.connections[0].keys.secret
+        );
         assert_eq!(relaunched.settings.source, app.settings.source);
         relaunched.settings.manifest_url = url;
         run(&mut relaunched, false)?;
