@@ -85,8 +85,8 @@ pub fn read(file: &mut (impl Read + Seek)) -> io::Result<Embedded> {
 
 fn invalid(reason: &str) -> Embedded {
     Embedded::Invalid(trf!(
-        "Cet extracteur est invalide : {reason}. Demandez un nouvel extracteur à l’expéditeur.",
-        "This extractor is invalid: {reason}. Ask the sender for a new extractor."
+        "Cet extracteur est invalide : {reason}.",
+        "This extractor is invalid: {reason}."
     ))
 }
 

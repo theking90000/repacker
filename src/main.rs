@@ -1082,10 +1082,7 @@ impl App {
                 ui,
                 icon::PACKAGE,
                 tr!("Fichier de sortie", "Output file"),
-                tr!(
-                    "Extracteur .exe à transmettre au destinataire",
-                    "Extractor .exe to send to the recipient"
-                ),
+                tr!("Extracteur .exe à transmettre", "Extractor .exe to send"),
             );
             widgets::folder_field(
                 ui,
@@ -1824,8 +1821,8 @@ impl App {
                     tr!("Lien de restauration", "Restore link"),
                     if verified {
                         tr!(
-                            "Accès public vérifié : partagez ce lien avec le destinataire.",
-                            "Public access verified: share this link with the recipient."
+                            "Accès public vérifié : partagez ce lien.",
+                            "Public access verified: share this link."
                         )
                     } else {
                         tr!(
