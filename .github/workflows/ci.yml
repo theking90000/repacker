@@ -7,13 +7,21 @@ on:
 permissions:
   contents: read
 
+# A newer push on the same branch cancels the run still in progress.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      # Caches the registry and compiled dependencies; shared with Release.
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-release
       - name: Build
         run: cargo build --release --locked
       - name: Test
