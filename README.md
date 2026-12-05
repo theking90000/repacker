@@ -1,49 +1,62 @@
 # NetworkRepacker
 
-Application graphique Windows en Rust et egui. À terme, elle exportera un dossier vers un stockage compatible S3 et le restaurera depuis une seule URL HTTPS publique, en streaming et avec reprise par bloc.
+**Share a huge folder with a single link.**
 
-## État du projet
+NetworkRepacker is a small Windows desktop app that makes it easy to distribute large compressed *repacks* (game installs, asset libraries, project folders and the like) and, to some extent, to create them. You upload a folder once to your own S3-compatible storage. The app gives you one public HTTPS link. Anyone with the app can paste that link and get the exact same folder back, with no account, no access keys and no extra software.
 
-La fenêtre propose Exporter, Restaurer et Transferts. Dans **Exporter**, indiquez le nom d’un profil AWS déjà configuré sous Windows, l’endpoint HTTPS, le bucket et la région. Choisissez le dossier source et lancez **Exporter / reprendre**. **Nouvel export** attribue une nouvelle session. Pour un CDN, l’URL publique de base doit correspondre à la racine du bucket. La fenêtre vérifie le manifeste et l’accès aux objets avant d’afficher **Copier le lien**.
+It is built for real-world sizes: archives of a few hundred gigabytes that mix thousands of tiny files with files of tens of gigabytes.
 
-Dans **Restaurer**, collez le lien et choisissez un nouveau dossier de destination. Les commandes de reprise reprennent la dernière opération avec les mêmes paramètres. L’écran affiche le nombre de blocs validés et les erreurs. Les réglages et les plans privés sont conservés dans `%LOCALAPPDATA%\NetworkRepacker`. Les clés restent dans le profil AWS. La restauration utilise uniquement l’accès anonyme HTTPS.
+## Why
 
-Le noyau traite les fichiers ordinaires et les dossiers dans un ordre stable, y compris les entrées vides. Les blocs font 64 Mio par défaut, avec une limite de 128 Mio. Chaque bloc utilise une trame zstd indépendante au niveau 12 si elle réduit sa taille. Le manifeste JSON versionné référence les plages sur 64 bits et le SHA-256 des octets stockés. Le dépôt local reste utilisable pour les tests.
+Sharing a big folder usually means making a giant archive first, filling your disk twice, then uploading a single fragile file that has to start over when the connection drops. NetworkRepacker skips all of that:
 
-L’API `transport::S3Upload` envoie les blocs avec des PUT signés SigV4 et un adressage S3 par chemin. Chaque export crée un nouveau préfixe UUID, dans lequel les noms des objets dérivent de l’ordre des blocs. Le manifeste est envoyé après tous les blocs et après la vérification finale de l’inventaire source. L’appel renvoie la clé objet du manifeste. L’accès anonyme dépend de la configuration existante du stockage ou de sa distribution HTTPS. Un envoi interrompu peut laisser des blocs sous son préfixe.
+- **No intermediate archive.** The folder is read, compressed and uploaded on the fly, piece by piece.
+- **Built-in compression.** Each piece is compressed and stored as is when compression would not help. The app shows how much space and bandwidth you saved.
+- **Resumable both ways.** An interrupted upload continues where it stopped, without re-reading or re-uploading what is already done. A download can be paused, resumed later or cancelled.
+- **Verified end to end.** Every piece is checked when it is downloaded, so the recipient gets exactly what you uploaded or a clear error.
+- **Your storage, your rules.** Works with any S3-compatible provider. There is no third-party cloud, no server to run and no installer: it is a single executable.
 
-L’API `transport::restore_https` lit une URL HTTPS de manifeste sans identifiants, paramètres ni fragment, puis télécharge les objets voisins par GET complets. Les clients signés et anonymes sont distincts et refusent les redirections. Les requêtes avancent par lots de quatre au maximum et les tailles du manifeste et des blocs sont bornées. La restauration vérifie les chemins, les plages, les longueurs et les empreintes, puis publie le dossier complet sans écraser une destination existante. Elle refuse les points de réanalyse détectés. Une interruption laisse un état local réutilisable.
+## How it works
 
-`cargo test --lib` exécute les tests locaux, dont une fixture HTTP pour vérifier les requêtes signées, l’ordre de publication, le téléchargement anonyme et le rejet d’une corruption, d’un GET partiel ou d’une redirection. Le test S3 réel est ignoré par défaut et exige des paramètres de test explicites.
+### Share a folder (Export)
 
-## Reprise durable
+1. Open **Connections** and add your S3 storage: endpoint, bucket, region and access keys. You can also give an optional public URL, for example a CDN in front of the bucket. You can keep several named connections.
+2. Go to **Export**, pick the connection and the folder to share, and optionally a prefix (a "subfolder" in the bucket).
+3. Click **Export / resume**. The **Transfers** dashboard shows the progress, throughput, compression savings and an estimate of the remaining time.
+4. When it finishes, the app checks that the link is publicly reachable. Copy the link and send it to whoever needs the folder.
 
-Pour reprendre un envoi, appeler `transport::S3Upload::upload_resumable` avec le même dossier source, préfixe, profil et répertoire de session local, en dehors de la source. Le plan local contient l’inventaire, les réglages et l’UUID, sans identifiants. S3 fait foi pour les blocs : l’application régénère les blocs localement et vérifie par GET signé les métadonnées, la longueur et le SHA-256 distants. Elle renvoie les blocs absents ou incohérents avant publication. Un manifeste déjà publié est comparé au résultat et aucun objet de cet export n’est réécrit s’il est déjà publié. La reprise exige l’accès signé en lecture aux objets et un stockage qui renvoie 404 pour un objet absent. Un verrou protège la session locale. Deux machines concurrentes ne doivent pas écrire dans le même export.
+If the upload is interrupted, just click **Export / resume** again with the same folder. Already uploaded pieces are skipped. If the source folder has changed in the meantime (files added, removed, or with a different size or modification date), the export stops with a clear message instead of publishing something inconsistent.
 
-Le plan privé n’est pas transmis au bucket. La reprise sur un autre PC après perte du plan local exige un futur stockage séparé dont la confidentialité aura été vérifiée. Les objets S3 et leurs métadonnées conservent l’état des blocs validés.
+### Get a folder (Restore)
 
-À la restauration, un journal voisin lie le SHA-256 du manifeste au chemin de destination et au dossier partiel. Les plages écrites sont synchronisées avant l’ajout de l’empreinte du bloc au journal. À la réouverture, l’application relit les plages validées et reprend à partir de la première divergence ou de la fin du journal. La publication renomme le dossier complet sans remplacer la destination. Le journal est conservé pour reconnaître une publication déjà réalisée. Les tests locaux simulent une interruption, une écriture de journal tronquée et une confirmation PUT perdue.
+1. Go to **Restore** and paste the link you received.
+2. Choose where to put the folder. It must be a new folder: an existing one is never overwritten.
+3. Click **Restore / resume**. You can pause, resume, or cancel and clean up at any time.
 
-### Lots et évolution du pipeline
+The recipient needs nothing but the app and the link.
 
-À l’envoi, la lecture et zstd matérialisent des tampons par bloc. Les octets stockés sont copiés dans le lot de quatre avant le lancement des PUT. Le lot suivant attend la fin de tous les PUT du lot courant. À la réception, chaque GET alloue un tampon à la taille stockée. Tous les GET d’un lot se terminent avant sa consommation, puis le décodeur peut allouer un tampon supplémentaire à la taille décompressée.
+## Good to know
 
-Une évolution compatible consisterait à faire lire chaque plage source par un `Read` à la demande et à alimenter des workers persistants par une file bornée en octets, avec des limites distinctes pour les opérations réseau et disque. Pour les PUT signés qui exigent la taille et le hachage avant l’envoi, un fichier temporaire par bloc permettrait de calculer ces valeurs en flux puis de transmettre le fichier par morceaux. À la réception, le hachage des octets réseau et la décompression progresseraient ensemble vers les fichiers partiels, avec validation du journal seulement après réception complète et persistance. Le défaut reste 64 Mio et cette version refuse les blocs de plus de 128 Mio.
+- **Public access is up to you.** The bucket, or the CDN in front of it, must already allow anonymous reads. NetworkRepacker never changes your bucket permissions.
+- **One export per prefix.** The link points to `<prefix>/manifest.json`. The app refuses to overwrite an existing export, so use a new prefix for each repack. Do not run two exports to the same prefix from different machines at the same time.
+- **Where things are stored.**
+  - Connections and settings are saved, only when you click **Save**, in `NetworkRepacker.s3.json` next to the executable. Secret keys in that file are encrypted for your Windows user account.
+  - Upload progress is kept in a visible `NetworkRepacker-resume` folder inside the source folder. It is never uploaded.
+- **What is copied.** File and folder contents and structure, including empty files and folders. Owners, permissions and ACLs are not.
+- **Look and feel.** A Windows 11 style interface with light and dark themes that follow Windows, or can be switched from the sidebar.
 
-## Compiler et lancer sous Windows
+## Status
 
-Prérequis : Rust stable avec Cargo et rustfmt, cible Windows MSVC et outils de compilation C++ MSVC avec le SDK Windows. Cargo doit pouvoir récupérer les dépendances lors de la première compilation.
+Early development, before the first official release. Export, restore, resumable transfers on both sides and connection management all work. Large-scale testing is ongoing. The archive format may still change before v1.0, with no compatibility promise for exports made by development builds. The interface is currently in French. This README uses English names for its buttons and pages.
 
-Depuis la racine du dépôt :
+## Building from source
+
+Requirements: stable Rust with Cargo, the Windows MSVC target and the MSVC C++ build tools with the Windows SDK.
 
 ```powershell
-cargo fmt --check
-cargo check
-cargo test --lib
-cargo build
-cargo run
+cargo build --release
 ```
 
-On peut également ouvrir `target\debug\NetworkRepacker.exe` depuis l’Explorateur. L’exécutable ouvre une fenêtre graphique.
+The app is `target\release\NetworkRepacker.exe`: a single executable that opens a window. `cargo test --lib` runs the local test suite. The test against a real S3 bucket is ignored by default and needs explicit test credentials.
 
-Les exigences des prochaines passes figurent dans [la spécification](SPECIFICATION.md).
+Technical design notes, in French and partly outdated, are in [SPECIFICATION.md](SPECIFICATION.md).
