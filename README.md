@@ -25,7 +25,7 @@ Under **Create an extractor**, paste an export link to get a single standalone `
   <img src="docs/screenshots/extractor-dialog.png" alt="Extractor asking where to extract" width="476">
 </p>
 <p>
-  <img src="docs/screenshots/extractor-progress.png" alt="Extraction in progress" width="656">
+  <img src="docs/screenshots/extractor-progress.png" alt="Extraction in progress" width="560">
 </p>
 
 ## Building from source

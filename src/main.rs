@@ -1267,8 +1267,7 @@ impl App {
                 .inner
                 .clicked()
             {
-                ui.ctx()
-                    .send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(640.0, 600.0)));
+                grow_for_progress(ui.ctx());
                 self.launch(ui.ctx(), false);
             }
         });
@@ -2275,6 +2274,26 @@ fn dialog<R>(
             ui.set_width(460.0);
             add(ui)
         })
+}
+
+/// Enlarges the extractor window so the whole progress view fits, within the
+/// screen height; smaller screens scroll.
+fn grow_for_progress(ctx: &egui::Context) {
+    const WIDTH: f32 = 640.0;
+    const HEIGHT: f32 = 860.0;
+    // Room for the title bar and the taskbar.
+    const MARGIN: f32 = 90.0;
+    let (monitor, outer) = ctx.input(|i| (i.viewport().monitor_size, i.viewport().outer_rect));
+    let height = monitor.map_or(HEIGHT, |monitor| HEIGHT.min(monitor.y - MARGIN));
+    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(WIDTH, height)));
+    if let (Some(monitor), Some(outer)) = (monitor, outer) {
+        let top =
+            (outer.center().y - height / 2.0).clamp(0.0, (monitor.y - height - MARGIN).max(0.0));
+        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
+            outer.left(),
+            top,
+        )));
+    }
 }
 
 fn dialog_buttons(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
