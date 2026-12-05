@@ -1209,93 +1209,82 @@ impl App {
     /// Whole window of an extractor: where to extract, then the transfer.
     fn extract_window(&mut self, ui: &mut egui::Ui) {
         if let Mode::Invalid(error) = &self.mode {
-            widgets::page_header(
-                ui,
-                tr!("Extracteur invalide", "Invalid extractor"),
-                tr!(
-                    "Aucun téléchargement n’a été lancé.",
-                    "No download was started."
-                ),
-            );
-            info_bar(ui, Severity::Error, "", error);
+            let p = palette(ui.ctx());
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(icon::ERROR.to_string())
+                        .font(theme::icon_font(16.0))
+                        .color(p.critical),
+                );
+                ui.label(
+                    egui::RichText::new(tr!("Extracteur invalide", "Invalid extractor"))
+                        .font(semibold(15.0))
+                        .color(p.text),
+                );
+            });
+            ui.add_space(size::S);
+            ui.label(error.as_str());
             ui.add_space(size::M);
-            if button(ui, Kind::Standard, None, tr!("Fermer", "Close")).clicked() {
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-            }
+            dialog_buttons(ui, |ui| {
+                if button(ui, Kind::Standard, None, tr!("Fermer", "Close")).clicked() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
             return;
         }
         if self.kind.is_some() {
             self.transfers(ui);
             return;
         }
-        widgets::page_header(
-            ui,
-            tr!("Où extraire ?", "Where to extract?"),
-            tr!(
-                "Choisissez un nouveau dossier, puis lancez l’extraction.",
-                "Choose a new folder, then start the extraction."
-            ),
+        let p = palette(ui.ctx());
+        ui.label(
+            egui::RichText::new(tr!("Où extraire ?", "Where to extract?"))
+                .font(semibold(15.0))
+                .color(p.text),
         );
-        card(ui, |ui| {
-            card_title(
-                ui,
-                icon::LINK,
-                tr!("Lien de l’export", "Export link"),
-                tr!(
-                    "Rien n’est téléchargé avant de cliquer sur Extraire.",
-                    "Nothing is downloaded before you click Extract."
-                ),
-            );
-            ui.add(egui::Label::new(self.settings.manifest_url.as_str()).wrap());
-        });
-        card(ui, |ui| {
-            card_title(
-                ui,
-                icon::FOLDER,
-                "Destination",
-                tr!(
-                    "Nouveau dossier où reconstituer les fichiers",
-                    "New folder to rebuild the files in"
-                ),
-            );
-            widgets::folder_field(
-                ui,
-                tr!("Nouveau dossier de destination", "New destination folder"),
-                &mut self.settings.destination,
-                tr!("D:\\Restauration\\Projet", "D:\\Restore\\Project"),
-                || {
-                    folder_picker::select(true).map(|folder| {
-                        folder
-                            .join(tr!("NetworkRepacker-restaure", "NetworkRepacker-restored"))
-                            .to_string_lossy()
-                            .into_owned()
-                    })
-                },
-            );
-            caption(
-                ui,
-                tr!(
-                    "Un dossier existant n’est jamais écrasé. Pour reprendre une extraction interrompue, choisissez le même dossier.",
-                    "An existing folder is never overwritten. To resume an interrupted extraction, choose the same folder."
-                ),
-            );
-        });
-        ui.add_space(size::XS);
+        ui.add_space(size::S);
+        widgets::folder_field(
+            ui,
+            "",
+            &mut self.settings.destination,
+            tr!(r"D:\Restauration\Projet", r"D:\Restore\Project"),
+            || {
+                folder_picker::select(true).map(|folder| {
+                    folder
+                        .join(tr!("NetworkRepacker-restaure", "NetworkRepacker-restored"))
+                        .to_string_lossy()
+                        .into_owned()
+                })
+            },
+        );
+        ui.add_space(size::M);
         let ready = !self.settings.destination.trim().is_empty();
-        if ui
-            .add_enabled_ui(ready, |ui| {
-                button(
-                    ui,
-                    Kind::Accent,
-                    Some(icon::DOWNLOAD),
-                    tr!("Extraire", "Extract"),
-                )
-            })
-            .inner
-            .clicked()
-        {
-            self.launch(ui.ctx(), false);
-        }
+        dialog_buttons(ui, |ui| {
+            if button(ui, Kind::Standard, None, tr!("Annuler", "Cancel")).clicked() {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            if ui
+                .add_enabled_ui(ready, |ui| {
+                    button(ui, Kind::Accent, None, tr!("Extraire", "Extract"))
+                })
+                .inner
+                .clicked()
+            {
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(640.0, 600.0)));
+                self.launch(ui.ctx(), false);
+            }
+        });
+        ui.add_space(size::M);
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(self.settings.manifest_url.as_str())
+                    .size(10.5)
+                    .color(p.text_disabled),
+            )
+            .truncate(),
+        )
+        .on_hover_text(self.settings.manifest_url.as_str());
     }
 
     fn connections_page(&mut self, ui: &mut egui::Ui) {
@@ -2210,7 +2199,7 @@ impl eframe::App for App {
                         .auto_shrink(false)
                         .show(ui, |ui| {
                             egui::Frame::new()
-                                .inner_margin(egui::Margin::same(28))
+                                .inner_margin(egui::Margin::same(20))
                                 .show(ui, |ui| self.extract_window(ui));
                         });
                 });
@@ -2452,8 +2441,8 @@ fn main() -> eframe::Result {
             .with_min_inner_size([760.0, 540.0])
     } else {
         egui::ViewportBuilder::default()
-            .with_inner_size([640.0, 600.0])
-            .with_min_inner_size([480.0, 420.0])
+            .with_inner_size([460.0, 190.0])
+            .with_min_inner_size([380.0, 190.0])
     };
     eframe::run_native(
         "NetworkRepacker",

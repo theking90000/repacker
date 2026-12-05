@@ -262,8 +262,11 @@ pub fn folder_field(
     pick: impl FnOnce() -> Option<String>,
 ) {
     let p = palette(ui.ctx());
-    let title = ui.label(RichText::new(label).size(13.0).color(p.text));
-    ui.add_space(-size::XS);
+    let title = (!label.is_empty()).then(|| {
+        let title = ui.label(RichText::new(label).size(13.0).color(p.text));
+        ui.add_space(-size::XS);
+        title.id
+    });
     right_row(ui, size::CONTROL_HEIGHT, |ui| {
         if button(
             ui,
@@ -278,7 +281,10 @@ pub fn folder_field(
             *value = path;
         }
         let width = ui.available_width();
-        edit(ui, value, hint, false, width).labelled_by(title.id);
+        let field = edit(ui, value, hint, false, width);
+        if let Some(title) = title {
+            field.labelled_by(title);
+        }
     });
     ui.add_space(size::XS);
 }
