@@ -4,7 +4,9 @@ Application graphique Windows en Rust et egui. À terme, elle exportera un dossi
 
 ## État du projet
 
-La fenêtre propose les vues Exporter, Restaurer et Transferts. Les actions réseau sont disponibles via la bibliothèque Rust pour validation. Leur intégration dans la fenêtre, les profils, le stockage permanent des identifiants et les commandes de pause restent à implémenter.
+La fenêtre propose Exporter, Restaurer et Transferts. Dans **Exporter**, indiquez le nom d’un profil AWS déjà configuré sous Windows, l’endpoint HTTPS, le bucket et la région. Choisissez le dossier source et lancez **Exporter / reprendre**. **Nouvel export** attribue une nouvelle session. Pour un CDN, l’URL publique de base doit correspondre à la racine du bucket. La fenêtre vérifie le manifeste et l’accès aux objets avant d’afficher **Copier le lien**.
+
+Dans **Restaurer**, collez le lien et choisissez un nouveau dossier de destination. Les commandes de reprise reprennent la dernière opération avec les mêmes paramètres. L’écran affiche le nombre de blocs validés et les erreurs. Les réglages et les plans privés sont conservés dans `%LOCALAPPDATA%\NetworkRepacker`. Les clés restent dans le profil AWS. La restauration utilise uniquement l’accès anonyme HTTPS.
 
 Le noyau traite les fichiers ordinaires et les dossiers dans un ordre stable, y compris les entrées vides. Les blocs font 64 Mio par défaut, avec une limite de 128 Mio. Chaque bloc utilise une trame zstd indépendante au niveau 12 si elle réduit sa taille. Le manifeste JSON versionné référence les plages sur 64 bits et le SHA-256 des octets stockés. Le dépôt local reste utilisable pour les tests.
 

@@ -118,6 +118,17 @@ impl S3Upload {
         block_size: u64,
         session: &Path,
     ) -> io::Result<String> {
+        self.upload_resumable_with_progress(source, prefix, block_size, session, |_| {})
+    }
+
+    pub fn upload_resumable_with_progress(
+        &self,
+        source: &Path,
+        prefix: &str,
+        block_size: u64,
+        session: &Path,
+        mut report: impl FnMut(usize),
+    ) -> io::Result<String> {
         check_prefix(prefix)?;
         format::block_size(block_size)?;
         let source = crate::DirectoryChain::open(source)?;
@@ -177,6 +188,7 @@ impl S3Upload {
                         continuing,
                         existing.is_some(),
                     )?;
+                    report(index + 1);
                 }
                 Ok(())
             },
@@ -420,49 +432,122 @@ pub fn restore_https(manifest_url: &str, destination: &Path) -> io::Result<()> {
 
 fn restore_url(manifest_url: &str, destination: &Path, loopback_http: bool) -> io::Result<()> {
     let url = secure_url(manifest_url, loopback_http)?;
-    restore_http(client(loopback_http)?, url, destination)
+    restore_http(client(loopback_http)?, url, destination, |_| {})
 }
 
-fn restore_http(client: Client, url: Url, destination: &Path) -> io::Result<()> {
+/// Checks that the unsigned URL serves a valid manifest and all objects answer
+/// anonymous HEAD requests with the expected stored length.
+pub fn verify_public_access(manifest_url: &str) -> io::Result<()> {
+    let url = secure_url(manifest_url, false)?;
+    let client = client(false)?;
+    let data = read_index_bytes(get(&client, url.clone())?)?;
+    let manifest = parse_index(data.as_slice())?;
+    manifest.validate()?;
+    for (base, blocks) in manifest.blocks.chunks(CONCURRENCY).enumerate() {
+        let results = thread::scope(|scope| {
+            let handles = blocks
+                .iter()
+                .enumerate()
+                .map(|(offset, block)| {
+                    let client = &client;
+                    let url = &url;
+                    scope.spawn(move || {
+                        let id = base * CONCURRENCY + offset;
+                        let object = url
+                            .join(&format::object_name(id))
+                            .map_err(|_| invalid("URL de bloc invalide"))?;
+                        let response = client
+                            .head(object)
+                            .header(ACCEPT_ENCODING, "identity")
+                            .send()
+                            .map_err(|_| io::Error::other("Échec du HEAD anonyme"))?;
+                        if response.status() != StatusCode::OK {
+                            return Err(status_error("HEAD anonyme", response.status()));
+                        }
+                        check_full_response(&response)?;
+                        let length = response
+                            .headers()
+                            .get(reqwest::header::CONTENT_LENGTH)
+                            .and_then(|value| value.to_str().ok())
+                            .and_then(|value| value.parse::<u64>().ok());
+                        if length != Some(block.stored_length) {
+                            return Err(invalid(format!(
+                                "Longueur publique inattendue pour le bloc {id}"
+                            )));
+                        }
+                        Ok(())
+                    })
+                })
+                .collect::<Vec<_>>();
+            handles.into_iter().map(join_worker).collect::<Vec<_>>()
+        });
+        results.into_iter().collect::<io::Result<()>>()?;
+    }
+    Ok(())
+}
+
+pub fn restore_https_with_progress(
+    manifest_url: &str,
+    destination: &Path,
+    progress: impl FnMut(usize),
+) -> io::Result<()> {
+    let url = secure_url(manifest_url, false)?;
+    restore_http(client(false)?, url, destination, progress)
+}
+
+fn restore_http(
+    client: Client,
+    url: Url,
+    destination: &Path,
+    report: impl FnMut(usize),
+) -> io::Result<()> {
     let bytes = read_index_bytes(get(&client, url.clone())?)?;
     let manifest = parse_index(bytes.as_slice())?;
     let hash = crate::digest(&bytes);
     drop(bytes);
 
     let mut pending = VecDeque::new();
-    crate::resume::restore(destination, &manifest, hash, |index, _| {
-        if pending.is_empty() {
-            let batch = manifest
-                .blocks
-                .iter()
-                .enumerate()
-                .skip(index)
-                .take(CONCURRENCY)
-                .collect::<Vec<_>>();
-            pending = thread::scope(|scope| {
-                let workers: Vec<_> = batch
-                    .into_iter()
-                    .map(|(id, block)| {
-                        let client = &client;
-                        let url = &url;
-                        scope.spawn(move || {
-                            download_block(client, url, id, block.stored_length).map_err(|error| {
-                                io::Error::new(error.kind(), format!("Bloc {id} : {error}"))
+    crate::resume::restore_with_progress(
+        destination,
+        &manifest,
+        hash,
+        |index, _| {
+            if pending.is_empty() {
+                let batch = manifest
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .skip(index)
+                    .take(CONCURRENCY)
+                    .collect::<Vec<_>>();
+                pending = thread::scope(|scope| {
+                    let workers: Vec<_> = batch
+                        .into_iter()
+                        .map(|(id, block)| {
+                            let client = &client;
+                            let url = &url;
+                            scope.spawn(move || {
+                                download_block(client, url, id, block.stored_length).map_err(
+                                    |error| {
+                                        io::Error::new(error.kind(), format!("Bloc {id} : {error}"))
+                                    },
+                                )
                             })
                         })
-                    })
-                    .collect();
-                // Join every worker even when a transfer in the batch fails.
-                workers
-                    .into_iter()
-                    .map(join_worker)
-                    .collect::<VecDeque<_>>()
-            });
-        }
-        pending
-            .pop_front()
-            .ok_or_else(|| invalid(format!("Bloc {index} absent")))?
-    })
+                        .collect();
+                    // Join every worker even when a transfer in the batch fails.
+                    workers
+                        .into_iter()
+                        .map(join_worker)
+                        .collect::<VecDeque<_>>()
+                });
+            }
+            pending
+                .pop_front()
+                .ok_or_else(|| invalid(format!("Bloc {index} absent")))?
+        },
+        report,
+    )
 }
 
 fn download_block(client: &Client, manifest: &Url, id: usize, size: u64) -> io::Result<Vec<u8>> {

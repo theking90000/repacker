@@ -120,11 +120,22 @@ fn file_info(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     Ok(info)
 }
 
+#[cfg(test)]
 pub(crate) fn restore(
     destination_path: &Path,
     manifest: &Manifest,
     manifest_sha256: String,
+    load: impl FnMut(usize, &Block) -> io::Result<Vec<u8>>,
+) -> io::Result<()> {
+    restore_with_progress(destination_path, manifest, manifest_sha256, load, |_| {})
+}
+
+pub(crate) fn restore_with_progress(
+    destination_path: &Path,
+    manifest: &Manifest,
+    manifest_sha256: String,
     mut load: impl FnMut(usize, &Block) -> io::Result<Vec<u8>>,
+    mut report: impl FnMut(usize),
 ) -> io::Result<()> {
     manifest.validate()?;
     let destination = Destination::resolve(destination_path)?;
@@ -203,6 +214,7 @@ pub(crate) fn restore(
             break;
         }
     }
+    report(first_bad);
     let position = first_bad as u64 * JOURNAL_RECORD as u64;
     progress.set_len(position)?;
     progress.seek(SeekFrom::Start(position))?;
@@ -234,6 +246,7 @@ pub(crate) fn restore(
         )?;
         progress.write_all(&Sha256::digest(decoded))?;
         progress.sync_all()?;
+        report(id + 1);
     }
     drop(work);
     windows::publish(&payload, &parent, &destination.name)
