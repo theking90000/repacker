@@ -203,6 +203,7 @@ pub mod icon {
     pub const MOON: char = '\u{E708}';
     pub const LANGUAGE: char = '\u{F2B7}';
     pub const LOCK: char = '\u{E72E}';
+    pub const PACKAGE: char = '\u{E7B8}';
 }
 
 pub const ICON_FAMILY: &str = "icons";

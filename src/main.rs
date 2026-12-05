@@ -2,6 +2,7 @@
 
 #[macro_use]
 mod i18n;
+mod extractor;
 mod folder_picker;
 mod s3_config;
 mod theme;
@@ -41,6 +42,16 @@ enum Page {
     Restore,
     Transfers,
     Connections,
+    Extractor,
+}
+
+/// What the running executable is: the full application, or an extractor
+/// carrying a manifest link (see `extractor`).
+#[derive(PartialEq)]
+enum Mode {
+    Normal,
+    Extractor,
+    Invalid(String),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -163,7 +174,11 @@ impl TransferMean {
 }
 
 struct App {
+    mode: Mode,
     page: Page,
+    extractor_url: String,
+    extractor_output: String,
+    confirm_extractor_overwrite: bool,
     config_path: Option<PathBuf>,
     config_snapshot: Option<Vec<u8>>,
     config_blocked: bool,
@@ -196,6 +211,19 @@ struct App {
 
 impl App {
     fn new(path: io::Result<PathBuf>) -> Self {
+        Self::base(path).with_startup_notice()
+    }
+
+    /// Extractor window: no configuration file is read or written.
+    fn extractor(mode: Mode, manifest_url: String) -> Self {
+        let mut app = Self::base(Err(io::Error::other("extractor")));
+        app.config_status = None;
+        app.mode = mode;
+        app.settings.manifest_url = manifest_url;
+        app
+    }
+
+    fn base(path: io::Result<PathBuf>) -> Self {
         let mut config_status = None;
         let config_path = path
             .map_err(|error| {
@@ -227,7 +255,11 @@ impl App {
             _ => (Settings::default(), Vec::new(), None, None),
         };
         Self {
+            mode: Mode::Normal,
             page: Page::default(),
+            extractor_url: String::new(),
+            extractor_output: String::new(),
+            confirm_extractor_overwrite: false,
             config_path,
             config_snapshot,
             config_blocked,
@@ -257,7 +289,6 @@ impl App {
             last_sample: None,
             copied_at: None,
         }
-        .with_startup_notice()
     }
 
     fn with_startup_notice(mut self) -> Self {
@@ -697,6 +728,12 @@ impl App {
                         tr!("Connexions", "Connections"),
                         None,
                     ),
+                    (
+                        Page::Extractor,
+                        icon::PACKAGE,
+                        tr!("Créer un extracteur", "Create an extractor"),
+                        None,
+                    ),
                 ];
                 let mut selected_rect = None;
                 for (page, glyph, label, badge) in items {
@@ -1011,6 +1048,254 @@ impl App {
                 );
             }
         });
+    }
+
+    fn extractor_page(&mut self, ui: &mut egui::Ui) {
+        widgets::page_header(
+            ui,
+            tr!("Créer un extracteur", "Create an extractor"),
+            tr!(
+                "Un seul .exe qui demande où extraire puis restaure l’export, sans installation ni clé.",
+                "A single .exe that asks where to extract, then restores the export, without installation or keys."
+            ),
+        );
+        card(ui, |ui| {
+            card_title(
+                ui,
+                icon::LINK,
+                tr!("Lien de l’export", "Export link"),
+                tr!(
+                    "URL HTTPS du manifeste publiée par l’export",
+                    "HTTPS URL of the manifest published by the export"
+                ),
+            );
+            widgets::text_field(
+                ui,
+                tr!("URL du manifeste", "Manifest URL"),
+                &mut self.extractor_url,
+                "https://…/manifest.json",
+                false,
+            );
+        });
+        card(ui, |ui| {
+            card_title(
+                ui,
+                icon::PACKAGE,
+                tr!("Fichier de sortie", "Output file"),
+                tr!(
+                    "Extracteur .exe à transmettre au destinataire",
+                    "Extractor .exe to send to the recipient"
+                ),
+            );
+            widgets::folder_field(
+                ui,
+                tr!("Fichier .exe de sortie", "Output .exe file"),
+                &mut self.extractor_output,
+                tr!("D:\\Partage\\Extracteur.exe", "D:\\Share\\Extractor.exe"),
+                || {
+                    folder_picker::select(true).map(|folder| {
+                        folder
+                            .join(tr!(
+                                "NetworkRepacker-extracteur.exe",
+                                "NetworkRepacker-extractor.exe"
+                            ))
+                            .to_string_lossy()
+                            .into_owned()
+                    })
+                },
+            );
+            caption(
+                ui,
+                tr!(
+                    "Copie de cet exécutable avec le lien ajouté à la fin. Aucune connexion, clé S3, réglage ni donnée de l’archive n’y est copié.",
+                    "A copy of this executable with the link appended. No connection, S3 key, setting or archive data is copied."
+                ),
+            );
+        });
+        ui.add_space(size::XS);
+        let ready =
+            !self.extractor_url.trim().is_empty() && !self.extractor_output.trim().is_empty();
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled_ui(ready, |ui| {
+                    button(
+                        ui,
+                        Kind::Accent,
+                        Some(icon::PACKAGE),
+                        tr!("Créer l’extracteur", "Create the extractor"),
+                    )
+                })
+                .inner
+                .clicked()
+            {
+                if Path::new(self.extractor_output.trim()).exists() {
+                    self.confirm_extractor_overwrite = true;
+                } else {
+                    self.create_extractor(false);
+                }
+            }
+            if !ready {
+                caption(
+                    ui,
+                    tr!(
+                        "Renseignez l’URL du manifeste et le fichier de sortie.",
+                        "Enter the manifest URL and the output file."
+                    ),
+                );
+            }
+        });
+        if self.confirm_extractor_overwrite {
+            let p = palette(ui.ctx());
+            let mut close = false;
+            let modal = dialog(ui.ctx(), "overwrite-extractor", |ui| {
+                ui.label(
+                    egui::RichText::new(tr!("Remplacer le fichier ?", "Replace the file?"))
+                        .font(semibold(20.0))
+                        .color(p.text),
+                );
+                ui.add_space(size::S);
+                ui.label(trf!(
+                    "{} existe déjà et sera remplacé.",
+                    "{} already exists and will be replaced.",
+                    self.extractor_output.trim()
+                ));
+                ui.add_space(size::L);
+                dialog_buttons(ui, |ui| {
+                    if button(ui, Kind::Standard, None, tr!("Annuler", "Cancel")).clicked() {
+                        close = true;
+                    }
+                    if button(
+                        ui,
+                        Kind::Danger,
+                        Some(icon::SAVE),
+                        tr!("Remplacer", "Replace"),
+                    )
+                    .clicked()
+                    {
+                        self.create_extractor(true);
+                        close = true;
+                    }
+                });
+            });
+            if close || modal.should_close() {
+                self.confirm_extractor_overwrite = false;
+            }
+        }
+    }
+
+    fn create_extractor(&mut self, overwrite: bool) {
+        let output = PathBuf::from(self.extractor_output.trim());
+        let result = std::env::current_exe()
+            .and_then(|source| extractor::create(&source, &output, &self.extractor_url, overwrite));
+        match result {
+            Ok(()) => self.toasts.push(
+                Severity::Success,
+                trf!(
+                    "Extracteur créé : {}",
+                    "Extractor created: {}",
+                    output.display()
+                ),
+            ),
+            Err(error) => self.toasts.push(
+                Severity::Error,
+                trf!(
+                    "Création de l’extracteur impossible : {error}",
+                    "Could not create the extractor: {error}"
+                ),
+            ),
+        }
+    }
+
+    /// Whole window of an extractor: where to extract, then the transfer.
+    fn extract_window(&mut self, ui: &mut egui::Ui) {
+        if let Mode::Invalid(error) = &self.mode {
+            widgets::page_header(
+                ui,
+                tr!("Extracteur invalide", "Invalid extractor"),
+                tr!(
+                    "Aucun téléchargement n’a été lancé.",
+                    "No download was started."
+                ),
+            );
+            info_bar(ui, Severity::Error, "", error);
+            ui.add_space(size::M);
+            if button(ui, Kind::Standard, None, tr!("Fermer", "Close")).clicked() {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            return;
+        }
+        if self.kind.is_some() {
+            self.transfers(ui);
+            return;
+        }
+        widgets::page_header(
+            ui,
+            tr!("Où extraire ?", "Where to extract?"),
+            tr!(
+                "Choisissez un nouveau dossier, puis lancez l’extraction.",
+                "Choose a new folder, then start the extraction."
+            ),
+        );
+        card(ui, |ui| {
+            card_title(
+                ui,
+                icon::LINK,
+                tr!("Lien de l’export", "Export link"),
+                tr!(
+                    "Rien n’est téléchargé avant de cliquer sur Extraire.",
+                    "Nothing is downloaded before you click Extract."
+                ),
+            );
+            ui.add(egui::Label::new(self.settings.manifest_url.as_str()).wrap());
+        });
+        card(ui, |ui| {
+            card_title(
+                ui,
+                icon::FOLDER,
+                "Destination",
+                tr!(
+                    "Nouveau dossier où reconstituer les fichiers",
+                    "New folder to rebuild the files in"
+                ),
+            );
+            widgets::folder_field(
+                ui,
+                tr!("Nouveau dossier de destination", "New destination folder"),
+                &mut self.settings.destination,
+                tr!("D:\\Restauration\\Projet", "D:\\Restore\\Project"),
+                || {
+                    folder_picker::select(true).map(|folder| {
+                        folder
+                            .join(tr!("NetworkRepacker-restaure", "NetworkRepacker-restored"))
+                            .to_string_lossy()
+                            .into_owned()
+                    })
+                },
+            );
+            caption(
+                ui,
+                tr!(
+                    "Un dossier existant n’est jamais écrasé. Pour reprendre une extraction interrompue, choisissez le même dossier.",
+                    "An existing folder is never overwritten. To resume an interrupted extraction, choose the same folder."
+                ),
+            );
+        });
+        ui.add_space(size::XS);
+        let ready = !self.settings.destination.trim().is_empty();
+        if ui
+            .add_enabled_ui(ready, |ui| {
+                button(
+                    ui,
+                    Kind::Accent,
+                    Some(icon::DOWNLOAD),
+                    tr!("Extraire", "Extract"),
+                )
+            })
+            .inner
+            .clicked()
+        {
+            self.launch(ui.ctx(), false);
+        }
     }
 
     fn connections_page(&mut self, ui: &mut egui::Ui) {
@@ -1917,6 +2202,21 @@ impl eframe::App for App {
         self.poll();
         self.sample_rate();
         let p = palette(ctx);
+        if self.mode != Mode::Normal {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(p.background))
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink(false)
+                        .show(ui, |ui| {
+                            egui::Frame::new()
+                                .inner_margin(egui::Margin::same(28))
+                                .show(ui, |ui| self.extract_window(ui));
+                        });
+                });
+            self.toasts.show(ctx);
+            return;
+        }
         self.sidebar(ctx);
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(p.background))
@@ -1940,6 +2240,9 @@ impl eframe::App for App {
                                 }
                                 Page::Connections => {
                                     ui.add_enabled_ui(!locked, |ui| self.connections_page(ui));
+                                }
+                                Page::Extractor => {
+                                    ui.add_enabled_ui(!locked, |ui| self.extractor_page(ui));
                                 }
                                 Page::Transfers => self.transfers(ui),
                             }
@@ -2140,17 +2443,32 @@ fn export_folder(
 }
 
 fn main() -> eframe::Result {
+    // An extractor has no settings: its messages follow the Windows language.
+    i18n::LanguageChoice::System.apply();
+    let embedded = extractor::current();
+    let viewport = if embedded == extractor::Embedded::Absent {
+        egui::ViewportBuilder::default()
+            .with_inner_size([1060.0, 740.0])
+            .with_min_inner_size([760.0, 540.0])
+    } else {
+        egui::ViewportBuilder::default()
+            .with_inner_size([640.0, 600.0])
+            .with_min_inner_size([480.0, 420.0])
+    };
     eframe::run_native(
         "NetworkRepacker",
         eframe::NativeOptions {
-            viewport: egui::ViewportBuilder::default()
-                .with_title("NetworkRepacker")
-                .with_inner_size([1060.0, 740.0])
-                .with_min_inner_size([760.0, 540.0]),
+            viewport: viewport.with_title("NetworkRepacker"),
             ..Default::default()
         },
         Box::new(|cc| {
-            let app = App::new(s3_config::beside_executable());
+            let app = match embedded {
+                extractor::Embedded::Absent => App::new(s3_config::beside_executable()),
+                extractor::Embedded::Link(url) => App::extractor(Mode::Extractor, url),
+                extractor::Embedded::Invalid(error) => {
+                    App::extractor(Mode::Invalid(error), String::new())
+                }
+            };
             app.settings.language.apply();
             theme::install(&cc.egui_ctx, app.settings.theme);
             Ok(Box::new(app))
