@@ -4,7 +4,6 @@ mod folder_picker;
 
 use std::{
     cell::Cell,
-    collections::VecDeque,
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
@@ -82,6 +81,7 @@ enum Event {
         wire: u64,
         at: Instant,
     },
+    TransferFinished(Instant),
     Exported {
         key: String,
         url: String,
@@ -90,6 +90,54 @@ enum Event {
     Restored(Option<String>),
     RestoreCancelled,
     Error(String),
+}
+
+struct TransferMean {
+    started: Instant,
+    finished: Option<Instant>,
+    pause_started: Option<Instant>,
+    paused: Duration,
+    useful: u64,
+    wire: u64,
+}
+
+impl TransferMean {
+    fn new(started: Instant) -> Self {
+        Self {
+            started,
+            finished: None,
+            pause_started: None,
+            paused: Duration::ZERO,
+            useful: 0,
+            wire: 0,
+        }
+    }
+
+    fn set_paused(&mut self, paused: bool, at: Instant) {
+        if self.finished.is_some() {
+            return;
+        }
+        if paused {
+            self.pause_started.get_or_insert(at);
+        } else if let Some(start) = self.pause_started.take() {
+            self.paused += at.saturating_duration_since(start);
+        }
+    }
+
+    fn finish(&mut self, at: Instant) {
+        if self.finished.is_none() {
+            self.set_paused(false, at);
+            self.finished = Some(at);
+        }
+    }
+
+    fn elapsed(&self, now: Instant) -> Duration {
+        self.finished
+            .or(self.pause_started)
+            .unwrap_or(now)
+            .saturating_duration_since(self.started)
+            .saturating_sub(self.paused)
+    }
 }
 
 struct App {
@@ -101,7 +149,7 @@ struct App {
     progress: Option<(usize, usize, &'static str)>,
     indexed: Option<(usize, u64)>,
     restore_written: Option<u64>,
-    rates: VecDeque<(Instant, u64, u64)>,
+    mean: Option<TransferMean>,
     restore_control: Option<Arc<RestoreControl>>,
     confirm_restore_cancel: bool,
     link: Option<(String, bool)>,
@@ -122,7 +170,7 @@ impl App {
             progress: None,
             indexed: None,
             restore_written: None,
-            rates: VecDeque::new(),
+            mean: None,
             restore_control: None,
             confirm_restore_cancel: false,
             link: None,
@@ -139,7 +187,7 @@ impl App {
         self.progress = None;
         self.indexed = None;
         self.restore_written = None;
-        self.rates.clear();
+        self.mean = None;
         let restore_control = (!export).then(|| Arc::new(RestoreControl::default()));
         self.restore_control = restore_control.clone();
         self.confirm_restore_cancel = false;
@@ -234,10 +282,9 @@ impl App {
                                 last_update.set(at);
                             }
                         },
-                    )?;
-                    if !outcome.published {
-                        send_progress(true);
-                    }
+                    );
+                    send_progress(true);
+                    let outcome = outcome?;
                     Ok(if outcome.published {
                         Event::Restored(outcome.cleanup_warning)
                     } else {
@@ -245,7 +292,9 @@ impl App {
                     })
                 }
             };
-            report(task().unwrap_or_else(|error| Event::Error(error.to_string())));
+            let result = task().unwrap_or_else(|error| Event::Error(error.to_string()));
+            report(Event::TransferFinished(Instant::now()));
+            report(result);
         });
     }
 
@@ -255,10 +304,7 @@ impl App {
         };
         loop {
             match receiver.try_recv() {
-                Ok(Event::Status(message)) => {
-                    self.message = message;
-                    self.rates.clear();
-                }
+                Ok(Event::Status(message)) => self.message = message,
                 Ok(Event::Indexing(files, bytes)) => self.indexed = Some((files, bytes)),
                 Ok(Event::Preparation(message, progress)) => {
                     self.message = message;
@@ -276,11 +322,16 @@ impl App {
                     self.message = message.into();
                     self.progress = Some((done, total, "blocs"));
                     self.restore_written = written;
-                    self.rates.push_back((at, useful, wire));
-                    while self.rates.len() > 2
-                        && at.saturating_duration_since(self.rates[1].0) >= Duration::from_secs(3)
-                    {
-                        self.rates.pop_front();
+                    let mean = self.mean.get_or_insert_with(|| TransferMean::new(at));
+                    mean.useful = useful;
+                    mean.wire = wire;
+                    if written.is_some() && done == total {
+                        mean.finish(at);
+                    }
+                }
+                Ok(Event::TransferFinished(at)) => {
+                    if let Some(mean) = &mut self.mean {
+                        mean.finish(at);
                     }
                 }
                 Ok(Event::Exported {
@@ -405,6 +456,9 @@ impl eframe::App for App {
                     if let Some(control) = &self.restore_control {
                         ctx.request_repaint_after(Duration::from_millis(250));
                         let state = control.state();
+                        if let Some(mean) = &mut self.mean {
+                            mean.set_paused(state == RestoreState::Paused, Instant::now());
+                        }
                         ui.horizontal(|ui| {
                             match state {
                                 RestoreState::Running => {
@@ -412,7 +466,12 @@ impl eframe::App for App {
                                 }
                                 RestoreState::Pausing => { ui.label("Mise en pause…"); }
                                 RestoreState::Paused => {
-                                    if ui.button("Reprendre").clicked() { control.resume(); }
+                                    if ui.button("Reprendre").clicked() {
+                                        control.resume();
+                                        if let Some(mean) = &mut self.mean {
+                                            mean.set_paused(false, Instant::now());
+                                        }
+                                    }
                                 }
                                 RestoreState::Cancelling => { ui.label("Annulation en cours…"); }
                                 RestoreState::Publishing => { ui.label("Publication locale…"); }
@@ -454,20 +513,6 @@ impl eframe::App for App {
                     if let Some(bytes) = self.restore_written {
                         ui.label(format!("{:.2} MB logiques écrits", bytes as f64 / 1e6));
                     }
-                    if let Some((start, useful_start, wire_start)) = self.rates.front().copied() {
-                        let (last, useful, wire) = self.rates.back().copied().unwrap();
-                        let now = Instant::now();
-                        let seconds = now.saturating_duration_since(start).as_secs_f64().max(0.25);
-                        let stale = now.saturating_duration_since(last) >= Duration::from_secs(3);
-                        let rate = |bytes: u64| if stale { 0.0 } else { bytes as f64 / seconds / 1e6 };
-                        ui.label(format!("Débit utile · {:.1} Mo/s", rate(useful - useful_start)));
-                        if self.restore_control.is_none() {
-                            ui.label(format!("Débit réseau (données PUT) · {:.1} Mo/s", rate(wire - wire_start)));
-                        }
-                        if !stale {
-                            ctx.request_repaint_after(Duration::from_millis(250));
-                        }
-                    }
                     if let Some((done, total, unit)) = self.progress {
                         let fraction = if total == 0 {
                             1.0
@@ -478,6 +523,17 @@ impl eframe::App for App {
                             egui::ProgressBar::new(fraction)
                                 .text(format!("{done}/{total} {unit} · {:.1} %", fraction * 100.0)),
                         );
+                    }
+                }
+                if let Some(mean) = &self.mean {
+                    let seconds = mean.elapsed(Instant::now()).as_secs_f64();
+                    let rate = |bytes: u64| if seconds > 0.0 { bytes as f64 / seconds / 1e6 } else { 0.0 };
+                    ui.label(format!("Débit moyen utile · {:.1} Mo/s", rate(mean.useful)));
+                    if self.restore_control.is_none() {
+                        ui.label(format!("Débit moyen réseau (données PUT) · {:.1} Mo/s", rate(mean.wire)));
+                    }
+                    if mean.finished.is_none() && mean.pause_started.is_none() {
+                        ctx.request_repaint_after(Duration::from_millis(250));
                     }
                 }
                 if let Some((url, verified)) = &self.link {
@@ -614,11 +670,7 @@ fn export_folder(
                 || at.duration_since(last_update) >= Duration::from_millis(250)
             {
                 let _ = sender.send(Event::Progress {
-                    message: if done == 0 {
-                        "Préparation des blocs…"
-                    } else {
-                        "Envoi vers S3"
-                    },
+                    message: "Envoi vers S3",
                     done,
                     total,
                     written: None,
@@ -631,6 +683,7 @@ fn export_folder(
             }
         },
     )?;
+    let _ = sender.send(Event::TransferFinished(Instant::now()));
     let url = format!("{public}/{key}");
     status("Vérification du lien public…".into());
     let access_error = verify_public_access(&url)
