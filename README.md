@@ -45,3 +45,7 @@ Requirements: stable Rust and the MSVC C++ build tools with the Windows SDK.
 ```powershell
 cargo build --release
 ```
+
+## License
+
+MIT, see [LICENSE](LICENSE).
