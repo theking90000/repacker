@@ -531,6 +531,27 @@ impl eframe::App for App {
                     ui.label(format!("Débit moyen utile · {:.1} Mo/s", rate(mean.useful)));
                     if self.restore_control.is_none() {
                         ui.label(format!("Débit moyen réseau (données PUT) · {:.1} Mo/s", rate(mean.wire)));
+                        let size = |bytes: u64| {
+                            let (divisor, unit) = if bytes >= 1_000_000_000 {
+                                (1e9, "Go")
+                            } else {
+                                (1e6, "Mo")
+                            };
+                            let value = format!("{:.2}", bytes as f64 / divisor).replace('.', ",");
+                            format!("{value} {unit}")
+                        };
+                        let mut summary = format!(
+                            "{} envoyés cette session sur {} d’origine",
+                            size(mean.wire),
+                            size(mean.useful),
+                        );
+                        if mean.useful != 0 {
+                            let savings = (1.0 - mean.wire as f64 / mean.useful as f64) * 100.0;
+                            summary.push_str(&format!(" · {savings:.0} % économisés"));
+                        }
+                        ui.label(summary).on_hover_text(
+                            "Corps des PUT de blocs confirmés cette session et taille originale de ces mêmes blocs. Les blocs déjà présents, les autres requêtes et les en-têtes sont exclus.",
+                        );
                     }
                     if mean.finished.is_none() && mean.pause_started.is_none() {
                         ctx.request_repaint_after(Duration::from_millis(250));
