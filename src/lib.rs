@@ -6,9 +6,9 @@ pub mod transport;
 mod windows;
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     os::windows::ffi::OsStrExt,
     path::Path,
     thread,
@@ -260,6 +260,7 @@ pub fn pack_local(source: &Path, store: &Path, block_size: u64) -> io::Result<()
         &source_dir,
         inventory,
         block_size,
+        &BTreeMap::new(),
         || Inventory::scan(source_dir.path()),
         |_| {},
         |id, _, bytes| {
@@ -272,10 +273,13 @@ pub fn pack_local(source: &Path, store: &Path, block_size: u64) -> io::Result<()
     store.publish(staging)
 }
 
+/// Encodes the logical stream block by block. Blocks listed in `known` keep their
+/// descriptor and are neither read from the source nor passed to `emit`.
 fn encode_inventory(
     source: &DirectoryChain,
     inventory: Inventory,
     block_size: u64,
+    known: &BTreeMap<usize, Block>,
     rescan: impl FnOnce() -> io::Result<Inventory>,
     indexed: impl FnOnce(usize),
     mut emit: impl FnMut(usize, &Block, Vec<u8>) -> io::Result<()>,
@@ -294,6 +298,9 @@ fn encode_inventory(
             .ok_or_else(|| invalid("Flux trop long"))?;
     }
     let count = format::block_count(total, block_size)?;
+    if known.keys().next_back().is_some_and(|&last| last >= count) {
+        return Err(invalid("Journal de blocs incompatible avec la source"));
+    }
     let mut manifest = Manifest {
         version: VERSION,
         export_id: None,
@@ -308,53 +315,114 @@ fn encode_inventory(
         .map_or(1, std::num::NonZeroUsize::get)
         .clamp(1, 4);
     thread::scope(|scope| -> io::Result<()> {
-        let mut pending = VecDeque::with_capacity(workers);
-        let mut buffer = Vec::new();
-        if total > 0 {
-            buffer.resize(block_size.min(total) as usize, 0);
-        }
-        let mut filled = 0;
-        for entry in &inventory.files {
-            let path = source.path().join(&entry.path);
-            let _parents = DirectoryChain::open(path.parent().expect("source has a parent"))?;
-            let mut file = open_existing(&path, false)?;
-            entry.check(&file)?;
-            let mut remaining = entry.length;
-            while remaining > 0 {
-                let length = remaining.min((buffer.len() - filled) as u64) as usize;
-                file.read_exact(&mut buffer[filled..filled + length])?;
-                filled += length;
-                remaining -= length as u64;
-                if filled == buffer.len() {
-                    let id = manifest.blocks.len() + pending.len();
-                    pending.push_back(scope.spawn(move || encode_block(id, block_size, buffer)));
-                    buffer = vec![
-                        0;
-                        total
-                            .saturating_sub((id as u64 + 1) * block_size)
-                            .min(block_size) as usize
-                    ];
-                    filled = 0;
-                    if id == 0 || pending.len() == workers {
-                        emit_encoded(&mut manifest, pending.pop_front().unwrap(), &mut emit)?;
-                    }
-                }
+        let mut reader = SourceReader::new(source, &inventory.files);
+        let mut pending = VecDeque::with_capacity(workers + 1);
+        let mut encoded_any = false;
+        for id in 0..count {
+            let offset = id as u64 * block_size;
+            let length = (total - offset).min(block_size);
+            if let Some(block) = known.get(&id) {
+                block.check(id, offset, length)?;
+                pending.push_back(Pending::Known(block.clone()));
+            } else {
+                let mut buffer = vec![0; length as usize];
+                reader.read_at(offset, &mut buffer)?;
+                pending.push_back(Pending::Encoding(
+                    scope.spawn(move || encode_block(id, block_size, buffer)),
+                ));
             }
-            entry.check(&file)?;
+            while let Some(front) = pending.front() {
+                // Known blocks cost nothing; the first new block is emitted early.
+                if !matches!(front, Pending::Known(_)) && encoded_any && pending.len() < workers {
+                    break;
+                }
+                encoded_any |=
+                    emit_pending(&mut manifest, pending.pop_front().unwrap(), &mut emit)?;
+            }
         }
-        if filled > 0 {
-            buffer.truncate(filled);
-            let id = manifest.blocks.len() + pending.len();
-            pending.push_back(scope.spawn(move || encode_block(id, block_size, buffer)));
-        }
-        while let Some(worker) = pending.pop_front() {
-            emit_encoded(&mut manifest, worker, &mut emit)?;
+        reader.finish()?;
+        while let Some(item) = pending.pop_front() {
+            emit_pending(&mut manifest, item, &mut emit)?;
         }
         Ok(())
     })?;
     inventory.matches(&rescan()?)?;
     manifest.validate()?;
     Ok(manifest)
+}
+
+enum Pending<'scope> {
+    Known(Block),
+    Encoding(thread::ScopedJoinHandle<'scope, io::Result<(Block, Vec<u8>)>>),
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Source bytes read by `SourceReader` on this thread, for resume tests.
+    pub(crate) static SOURCE_BYTES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Reads arbitrary ranges of the logical stream, keeping one source file open.
+/// Each file is checked against the inventory when opened and when released.
+struct SourceReader<'a> {
+    source: &'a DirectoryChain,
+    files: &'a [SourceFile],
+    ends: Vec<u64>,
+    open: Option<(usize, File, DirectoryChain)>,
+}
+
+impl<'a> SourceReader<'a> {
+    fn new(source: &'a DirectoryChain, files: &'a [SourceFile]) -> Self {
+        let mut end = 0;
+        let ends = files
+            .iter()
+            .map(|file| {
+                end += file.length;
+                end
+            })
+            .collect();
+        Self {
+            source,
+            files,
+            ends,
+            open: None,
+        }
+    }
+
+    fn read_at(&mut self, mut offset: u64, mut out: &mut [u8]) -> io::Result<()> {
+        #[cfg(test)]
+        SOURCE_BYTES_READ.with(|read| read.set(read.get() + out.len() as u64));
+        while !out.is_empty() {
+            let index = self.ends.partition_point(|&end| end <= offset);
+            let entry = self
+                .files
+                .get(index)
+                .ok_or_else(|| invalid("Plage hors du flux source"))?;
+            if self.open.as_ref().map(|open| open.0) != Some(index) {
+                self.finish()?;
+                let path = self.source.path().join(&entry.path);
+                let parents = DirectoryChain::open(path.parent().expect("source has a parent"))?;
+                let file = open_existing(&path, false)?;
+                entry.check(&file)?;
+                self.open = Some((index, file, parents));
+            }
+            let file = &mut self.open.as_mut().expect("source file is open").1;
+            let start = self.ends[index] - entry.length;
+            let length = (self.ends[index] - offset).min(out.len() as u64) as usize;
+            file.seek(SeekFrom::Start(offset - start))?;
+            file.read_exact(&mut out[..length])?;
+            offset += length as u64;
+            out = &mut out[length..];
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        if let Some((index, file, _)) = self.open.take() {
+            self.files[index].check(&file)?;
+        }
+        Ok(())
+    }
 }
 
 fn encode_block(id: usize, block_size: u64, bytes: Vec<u8>) -> io::Result<(Block, Vec<u8>)> {
@@ -376,18 +444,25 @@ fn encode_block(id: usize, block_size: u64, bytes: Vec<u8>) -> io::Result<(Block
     Ok((metadata, stored))
 }
 
-fn emit_encoded<'scope>(
+/// Adds the next block to the manifest; returns whether it was newly encoded.
+fn emit_pending(
     manifest: &mut Manifest,
-    worker: thread::ScopedJoinHandle<'scope, io::Result<(Block, Vec<u8>)>>,
+    item: Pending<'_>,
     emit: &mut impl FnMut(usize, &Block, Vec<u8>) -> io::Result<()>,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let id = manifest.blocks.len();
-    let (metadata, stored) = worker
-        .join()
-        .map_err(|_| io::Error::other("Échec d’un worker de compression"))??;
-    emit(id, &metadata, stored)?;
+    let (metadata, encoded) = match item {
+        Pending::Known(block) => (block, false),
+        Pending::Encoding(worker) => {
+            let (metadata, stored) = worker
+                .join()
+                .map_err(|_| io::Error::other("Échec d’un worker de compression"))??;
+            emit(id, &metadata, stored)?;
+            (metadata, true)
+        }
+    };
     manifest.blocks.push(metadata);
-    Ok(())
+    Ok(encoded)
 }
 
 struct LimitedWriter<W>(W, u64);

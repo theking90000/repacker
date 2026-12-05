@@ -36,7 +36,7 @@ pub(crate) enum Codec {
     Zstd,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Block {
     pub offset: u64,
@@ -118,22 +118,30 @@ impl Manifest {
         let mut offset = 0;
         for (id, block) in self.blocks.iter().enumerate() {
             let length = (total - offset).min(block_size);
-            let valid_storage = match block.codec {
-                Codec::Raw => block.stored_length == length,
-                Codec::Zstd => block.stored_length > 0 && block.stored_length < length,
-            };
-            if block.offset != offset
-                || block.length != length
-                || !valid_storage
-                || block.sha256.len() != 64
-                || !block
-                    .sha256
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            {
-                return Err(invalid(format!("Métadonnées invalides pour le bloc {id}")));
-            }
+            block.check(id, offset, length)?;
             offset += length;
+        }
+        Ok(())
+    }
+}
+
+impl Block {
+    /// Checks a descriptor against its expected place in the logical stream.
+    pub(crate) fn check(&self, id: usize, offset: u64, length: u64) -> io::Result<()> {
+        let valid_storage = match self.codec {
+            Codec::Raw => self.stored_length == length,
+            Codec::Zstd => self.stored_length > 0 && self.stored_length < length,
+        };
+        if self.offset != offset
+            || self.length != length
+            || !valid_storage
+            || self.sha256.len() != 64
+            || !self
+                .sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(invalid(format!("Métadonnées invalides pour le bloc {id}")));
         }
         Ok(())
     }

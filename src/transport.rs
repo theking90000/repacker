@@ -1,8 +1,8 @@
 use std::{
     cell::{Cell, RefCell},
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     fs,
-    io::{self, Read, Write},
+    io::{self, Read, Seek, Write},
     path::Path,
     sync::{Condvar, Mutex, mpsc},
     thread,
@@ -34,6 +34,8 @@ use crate::{
 const CONCURRENCY: usize = 4;
 pub const EXPORT_STATE_DIRECTORY: &str = "NetworkRepacker-resume";
 const EXPORT_OWNER_FILE: &str = "owner.json";
+const EXPORT_JOURNAL_FILE: &str = "blocks.jsonl";
+const MAX_JOURNAL_SIZE: u64 = 512 * 1024 * 1024;
 
 struct SourceExportState {
     directory: crate::Directory,
@@ -92,7 +94,7 @@ impl SourceExportState {
             let entry = entry?;
             if !matches!(
                 entry.file_name().to_str(),
-                Some(EXPORT_OWNER_FILE | "lock" | "export.json")
+                Some(EXPORT_OWNER_FILE | "lock" | "export.json" | EXPORT_JOURNAL_FILE)
             ) {
                 return Err(invalid(format!(
                     "Entrée inattendue dans le dossier réservé : {}",
@@ -214,14 +216,15 @@ impl S3Upload {
         let id = id.to_string();
         let source = DirectoryChain::open(source)?;
         let inventory = scan_export_without_source_state(source.path(), |_, _| {})?;
-        self.check_export_prefix(prefix, &inventory, block_size, None)?;
+        self.check_export_prefix(prefix, &inventory, block_size)?;
         let mut manifest = self.upload_blocks(
             &source,
             inventory,
             block_size,
             prefix,
             &id,
-            false,
+            &BTreeMap::new(),
+            None,
             || scan_export_without_source_state(source.path(), |_, _| {}),
             |_, _, _, _| {},
         )?;
@@ -341,9 +344,11 @@ impl S3Upload {
             || state.scan(source.path(), |_, _| {}),
             report,
         )?;
-        let cleanup = state
-            .validate(source.path())
-            .and_then(|()| fs::remove_file(state.directory.path().join("export.json")));
+        // The journal goes first: a plan without journal still refuses the published prefix.
+        let cleanup = state.validate(source.path()).and_then(|()| {
+            fs::remove_file(state.directory.path().join(EXPORT_JOURNAL_FILE))?;
+            fs::remove_file(state.directory.path().join("export.json"))
+        });
         Ok((key, cleanup.err().map(|error| error.to_string())))
     }
 
@@ -383,6 +388,9 @@ impl S3Upload {
             plan.inventory.matches(&inventory)?;
             plan
         } else {
+            crate::windows::absent(&session.join(EXPORT_JOURNAL_FILE)).map_err(|_| {
+                invalid("Journal de blocs présent sans plan d’export ; rien n’a été effacé")
+            })?;
             let plan = ExportPlan {
                 version: 1,
                 compression_level: Some(ZSTD_LEVEL),
@@ -399,33 +407,30 @@ impl S3Upload {
             plan
         };
         let key = export_key(prefix, MANIFEST);
-        let present = self.check_export_prefix(
-            prefix,
-            &inventory,
-            block_size,
-            continuing.then_some(plan.id.as_str()),
-        )?;
-        if !present.is_empty() {
-            // Validate every existing block against the source before issuing any PUT.
-            encode_inventory(
-                source,
-                inventory.clone(),
+        let (mut journal, recorded) = BlockJournal::open(session, &plan.id, continuing)?;
+        let known = if continuing {
+            self.reconcile_export(
+                prefix,
+                &inventory,
                 block_size,
-                &rescan,
-                |_| {},
-                |index, block, _| {
-                    if present.contains(&index)
-                        && !self.confirm_export_block(prefix, index, block, &plan.id)?
-                    {
-                        return Err(invalid(format!("Bloc de reprise absent : {index}")));
-                    }
-                    Ok(())
-                },
-            )?;
-            self.require_absent(&key)?;
-        }
+                &plan.id,
+                recorded,
+                &mut journal,
+            )?
+        } else {
+            self.check_export_prefix(prefix, &inventory, block_size)?;
+            BTreeMap::new()
+        };
         let mut manifest = self.upload_blocks(
-            source, inventory, block_size, prefix, &plan.id, continuing, rescan, report,
+            source,
+            inventory,
+            block_size,
+            prefix,
+            &plan.id,
+            &known,
+            Some(&mut journal),
+            rescan,
+            report,
         )?;
         manifest.export_id = Some(plan.id);
         let mut encoded = Vec::new();
@@ -435,40 +440,50 @@ impl S3Upload {
         Ok(key)
     }
 
-    fn remote_block_matches(
+    /// Resumes from the journal: confirmed blocks are trusted without any request,
+    /// and only blocks whose PUT outcome is unknown are checked with one HEAD each.
+    fn reconcile_export(
         &self,
-        key: &str,
-        block: &format::Block,
-        metadata: &[(&str, &str)],
-    ) -> io::Result<Option<bool>> {
-        let Some(mut response) = self.get_signed(key)? else {
-            return Ok(None);
-        };
-        if response
-            .content_length()
-            .is_some_and(|len| len != block.stored_length)
-            || metadata.iter().any(|(name, value)| {
-                response.headers().get(*name).and_then(|h| h.to_str().ok()) != Some(*value)
-            })
+        prefix: &str,
+        inventory: &Inventory,
+        block_size: u64,
+        owner: &str,
+        recorded: JournalState,
+        journal: &mut BlockJournal,
+    ) -> io::Result<BTreeMap<usize, format::Block>> {
+        let blocks = stream_block_count(inventory, block_size)?;
+        self.require_absent(&export_key(prefix, MANIFEST))?;
+        self.require_absent(&export_key(prefix, &format::object_name(blocks)))?;
+        let JournalState {
+            mut confirmed,
+            ambiguous,
+        } = recorded;
+        if confirmed
+            .keys()
+            .chain(ambiguous.keys())
+            .any(|&index| index >= blocks)
         {
-            return Ok(Some(false));
+            return Err(invalid("Journal de blocs incompatible avec la source"));
         }
-        let mut hash = Sha256::new();
-        let mut bytes = [0_u8; 64 * 1024];
-        let mut remaining = block.stored_length;
-        while remaining > 0 {
-            let length = (remaining as usize).min(bytes.len());
-            let read = response.read(&mut bytes[..length])?;
-            if read == 0 {
-                return Ok(Some(false));
+        for (index, block) in ambiguous {
+            let key = export_key(prefix, &format::object_name(index));
+            match self.head_signed(&key)? {
+                // The PUT never arrived: the block is encoded and sent again.
+                None => {}
+                // Metadata only: an accepted trade-off, not a proof of the stored bytes.
+                Some(response) if head_matches(&response, &block, owner) => {
+                    journal.confirmed(index)?;
+                    confirmed.insert(index, block);
+                }
+                Some(_) => {
+                    return Err(invalid(format!(
+                        "Objet S3 différent du bloc journalisé, rien n’a été écrasé : {key}"
+                    )));
+                }
             }
-            hash.update(&bytes[..read]);
-            remaining -= read as u64;
         }
-        Ok(Some(
-            response.read(&mut bytes[..1])? == 0
-                && format!("{:x}", hash.finalize()) == block.sha256,
-        ))
+        journal.sync()?;
+        Ok(confirmed)
     }
 
     fn head_signed(&self, key: &str) -> io::Result<Option<Response>> {
@@ -482,73 +497,40 @@ impl S3Upload {
 
     fn require_absent(&self, key: &str) -> io::Result<()> {
         if self.head_signed(key)?.is_some() {
-            return Err(invalid(format!("Objet S3 déjà présent : {key}")));
+            return Err(invalid(format!(
+                "Objet S3 déjà présent, origine non établie ; rien n’a été écrasé : {key}"
+            )));
         }
         Ok(())
     }
 
+    /// A new export requires an empty block range and no manifest.
     fn check_export_prefix(
         &self,
         prefix: &str,
         inventory: &Inventory,
         block_size: u64,
-        owner: Option<&str>,
-    ) -> io::Result<std::collections::BTreeSet<usize>> {
-        let block_size = format::block_size(block_size)?;
+    ) -> io::Result<()> {
+        let blocks = stream_block_count(inventory, block_size)?;
         self.require_absent(&export_key(prefix, MANIFEST))?;
-        let total = inventory.files.iter().try_fold(0_u64, |sum, file| {
-            sum.checked_add(file.length)
-                .ok_or_else(|| invalid("Flux trop long"))
-        })?;
-        let blocks = format::block_count(total, block_size)?;
         self.require_absent(&export_key(prefix, &format::object_name(blocks)))?;
         thread::scope(|scope| {
             let workers = (0..CONCURRENCY.min(blocks))
                 .map(|start| {
                     scope.spawn(move || {
-                        let mut present = Vec::new();
                         for index in (start..blocks).step_by(CONCURRENCY) {
                             let key = export_key(prefix, &format::object_name(index));
-                            if let Some(response) = self.head_signed(&key)? {
-                                let actual = response
-                                    .headers()
-                                    .get("x-amz-meta-export-id")
-                                    .and_then(|value| value.to_str().ok());
-                                if owner.is_none() || actual != owner {
-                                    return Err(invalid(format!("Collision S3 : {key}")));
-                                }
-                                present.push(index);
+                            if self.head_signed(&key)?.is_some() {
+                                return Err(invalid(format!("Collision S3 : {key}")));
                             }
                         }
-                        Ok(present)
+                        Ok(())
                     })
                 })
                 .collect::<Vec<_>>();
             let results = workers.into_iter().map(join_worker).collect::<Vec<_>>();
-            Ok(results
-                .into_iter()
-                .collect::<io::Result<Vec<_>>>()?
-                .into_iter()
-                .flatten()
-                .collect())
+            results.into_iter().collect::<io::Result<()>>()
         })
-    }
-
-    fn get_signed(&self, key: &str) -> io::Result<Option<Response>> {
-        let response = self.send_signed(
-            reqwest::Method::GET,
-            key,
-            None,
-            &[("accept-encoding", "identity")],
-        )?;
-        match response.status() {
-            StatusCode::NOT_FOUND => Ok(None),
-            StatusCode::OK => {
-                check_full_response(&response)?;
-                Ok(Some(response))
-            }
-            status => Err(status_error("GET S3", status)),
-        }
     }
 
     fn upload_blocks(
@@ -558,20 +540,26 @@ impl S3Upload {
         block_size: u64,
         folder: &str,
         owner: &str,
-        check_remote: bool,
+        known: &BTreeMap<usize, format::Block>,
+        journal: Option<&mut BlockJournal>,
         rescan: impl FnOnce() -> io::Result<Inventory>,
         report: impl FnMut(usize, usize, u64, u64),
     ) -> io::Result<format::Manifest> {
-        thread::scope(|scope| {
+        let journal = RefCell::new(journal);
+        let manifest = thread::scope(|scope| {
             let (send, receive) = mpsc::channel();
             let mut active = 0;
-            let mut confirmed = 0;
+            let mut confirmed = known.len();
             let mut uploaded = 0;
             let mut original = 0;
             let total = Cell::new(0);
             let report = RefCell::new(report);
-            let mut confirm = |result: io::Result<(u64, u64)>| {
-                let (stored, logical) = result?;
+            let mut confirm = |result: io::Result<(usize, u64, u64)>| {
+                let (index, stored, logical) = result?;
+                // Batched: made durable by the next descriptor or by the final sync.
+                if let Some(journal) = journal.borrow_mut().as_mut() {
+                    journal.confirmed(index)?;
+                }
                 uploaded += stored;
                 original += logical;
                 confirmed += 1;
@@ -587,10 +575,11 @@ impl S3Upload {
                 source,
                 inventory,
                 block_size,
+                known,
                 rescan,
                 |count| {
                     total.set(count);
-                    report.borrow_mut()(0, count, 0, 0);
+                    report.borrow_mut()(known.len(), count, 0, 0);
                 },
                 |index, block, bytes| {
                     while let Ok(result) = receive.try_recv() {
@@ -601,11 +590,15 @@ impl S3Upload {
                         confirm(wait()?)?;
                         active -= 1;
                     }
+                    // The descriptor is durable before its PUT can start.
+                    if let Some(journal) = journal.borrow_mut().as_mut() {
+                        journal.sending(index, block)?;
+                    }
                     let send = send.clone();
                     let block = block.clone();
                     thread::Builder::new().spawn_scoped(scope, move || {
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            self.upload_block(folder, index, block, bytes, owner, check_remote)
+                            self.upload_block(folder, index, block, bytes, owner)
                         }))
                         .unwrap_or_else(|_| Err(io::Error::other("Worker S3 interrompu")));
                         let _ = send.send(result);
@@ -617,8 +610,12 @@ impl S3Upload {
             for _ in 0..active {
                 confirm(wait()?)?;
             }
-            Ok(manifest)
-        })
+            Ok::<_, io::Error>(manifest)
+        })?;
+        if let Some(journal) = journal.into_inner() {
+            journal.sync()?;
+        }
+        Ok(manifest)
     }
 
     fn upload_block(
@@ -628,17 +625,10 @@ impl S3Upload {
         block: format::Block,
         bytes: Vec<u8>,
         owner: &str,
-        check_remote: bool,
-    ) -> io::Result<(u64, u64)> {
+    ) -> io::Result<(usize, u64, u64)> {
         let key = export_key(folder, &format::object_name(index));
-        (|| -> io::Result<(u64, u64)> {
-            if check_remote {
-                if self.confirm_export_block(folder, index, &block, owner)? {
-                    return Ok((0, 0));
-                }
-            } else {
-                self.require_absent(&key)?;
-            }
+        (|| -> io::Result<(usize, u64, u64)> {
+            self.require_absent(&key)?;
             self.put(
                 &key,
                 bytes,
@@ -650,29 +640,9 @@ impl S3Upload {
                     &block.stored_length.to_string(),
                 ),
             )?;
-            Ok((block.stored_length, block.length))
+            Ok((index, block.stored_length, block.length))
         })()
         .map_err(|error| io::Error::new(error.kind(), format!("Bloc {index} : {error}")))
-    }
-
-    fn confirm_export_block(
-        &self,
-        prefix: &str,
-        index: usize,
-        block: &format::Block,
-        owner: &str,
-    ) -> io::Result<bool> {
-        let key = export_key(prefix, &format::object_name(index));
-        let length = block.length.to_string();
-        let stored_length = block.stored_length.to_string();
-        let metadata = export_block_metadata(block, owner, &length, &stored_length);
-        match self.remote_block_matches(&key, block, &metadata)? {
-            Some(true) => Ok(true),
-            Some(false) => Err(invalid(format!(
-                "Bloc S3 incompatible avec cette reprise : {key}"
-            ))),
-            None => Ok(false),
-        }
     }
 
     fn put(
@@ -787,6 +757,151 @@ fn export_key(prefix: &str, name: &str) -> String {
         name.to_owned()
     } else {
         format!("{prefix}/{name}")
+    }
+}
+
+fn stream_block_count(inventory: &Inventory, block_size: u64) -> io::Result<usize> {
+    let block_size = format::block_size(block_size)?;
+    let total = inventory.files.iter().try_fold(0_u64, |sum, file| {
+        sum.checked_add(file.length)
+            .ok_or_else(|| invalid("Flux trop long"))
+    })?;
+    format::block_count(total, block_size)
+}
+
+fn head_matches(response: &Response, block: &format::Block, owner: &str) -> bool {
+    let length = block.length.to_string();
+    let stored_length = block.stored_length.to_string();
+    let header = |name: &str| {
+        response
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+    };
+    header("content-length") == Some(stored_length.as_str())
+        && export_block_metadata(block, owner, &length, &stored_length)
+            .iter()
+            .all(|(name, value)| header(name) == Some(*value))
+}
+
+/// One JSON line per event, without secrets. `sending` is written and synced before
+/// each PUT; `confirmed` only after the PUT succeeded.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(tag = "state", rename_all = "lowercase")]
+enum JournalRecord {
+    Sending {
+        export_id: String,
+        index: usize,
+        block: format::Block,
+    },
+    Confirmed {
+        export_id: String,
+        index: usize,
+    },
+}
+
+#[derive(Default)]
+struct JournalState {
+    confirmed: BTreeMap<usize, format::Block>,
+    /// Descriptor recorded, PUT outcome unknown.
+    ambiguous: BTreeMap<usize, format::Block>,
+}
+
+/// Append-only block journal kept next to the export plan.
+struct BlockJournal {
+    file: fs::File,
+    export_id: String,
+}
+
+impl BlockJournal {
+    fn open(session: &Path, export_id: &str, continuing: bool) -> io::Result<(Self, JournalState)> {
+        let path = session.join(EXPORT_JOURNAL_FILE);
+        if !continuing {
+            crate::windows::absent(&path)?;
+        }
+        let mut file = crate::resume::open_writable(&path, true)?;
+        let mut bytes = Vec::new();
+        (&mut file)
+            .take(MAX_JOURNAL_SIZE + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_JOURNAL_SIZE {
+            return Err(invalid("Journal de blocs trop volumineux"));
+        }
+        let complete = bytes
+            .iter()
+            .rposition(|&byte| byte == b'\n')
+            .map_or(0, |at| at + 1);
+        let mut state = JournalState::default();
+        for line in bytes[..complete].split(|&byte| byte == b'\n') {
+            if line.is_empty() {
+                continue;
+            }
+            let record = serde_json::from_slice(line)
+                .map_err(|_| invalid(format!("Journal de blocs illisible : {}", path.display())))?;
+            let (id, index) = match &record {
+                JournalRecord::Sending {
+                    export_id, index, ..
+                }
+                | JournalRecord::Confirmed { export_id, index } => (export_id, *index),
+            };
+            if id != export_id {
+                return Err(invalid("Journal de blocs d’une autre session d’export"));
+            }
+            match record {
+                JournalRecord::Sending { block, .. } if !state.confirmed.contains_key(&index) => {
+                    state.ambiguous.insert(index, block);
+                }
+                JournalRecord::Confirmed { .. } if state.ambiguous.contains_key(&index) => {
+                    let block = state.ambiguous.remove(&index).expect("recorded descriptor");
+                    state.confirmed.insert(index, block);
+                }
+                _ => {
+                    return Err(invalid(format!(
+                        "Journal de blocs incohérent au bloc {index}"
+                    )));
+                }
+            }
+        }
+        // A torn last line was never synced: either its PUT never started,
+        // or the confirmation is lost and the block stays ambiguous.
+        if complete != bytes.len() {
+            file.set_len(complete as u64)?;
+            file.sync_all()?;
+        }
+        file.seek(io::SeekFrom::End(0))?;
+        Ok((
+            Self {
+                file,
+                export_id: export_id.to_owned(),
+            },
+            state,
+        ))
+    }
+
+    fn sending(&mut self, index: usize, block: &format::Block) -> io::Result<()> {
+        self.append(&JournalRecord::Sending {
+            export_id: self.export_id.clone(),
+            index,
+            block: block.clone(),
+        })?;
+        self.sync()
+    }
+
+    fn confirmed(&mut self, index: usize) -> io::Result<()> {
+        self.append(&JournalRecord::Confirmed {
+            export_id: self.export_id.clone(),
+            index,
+        })
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        self.file.sync_data()
+    }
+
+    fn append(&mut self, record: &JournalRecord) -> io::Result<()> {
+        let mut line = serde_json::to_vec(record)?;
+        line.push(b'\n');
+        self.file.write_all(&line)
     }
 }
 

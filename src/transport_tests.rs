@@ -256,152 +256,238 @@ fn test_setting(setting: &str) -> io::Result<String> {
     std::env::var(&key).map_err(|_| invalid(format!("Paramètre de test absent : {key}")))
 }
 
+type FixtureObjects = BTreeMap<String, (Vec<u8>, BTreeMap<String, String>)>;
+
+#[derive(Default)]
+struct FixtureS3 {
+    objects: FixtureObjects,
+    requests: Vec<(String, String)>,
+    fail_manifest: bool,
+}
+
+/// Minimal signed S3 fixture: PUT, HEAD and GET on an in-memory store.
+fn serve_fixture(
+    listener: TcpListener,
+    state: Arc<Mutex<FixtureS3>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) -> io::Result<()> {
+    use std::sync::atomic::Ordering;
+    while !stop.load(Ordering::Acquire) {
+        let (mut stream, _) = match listener.accept() {
+            Ok(connection) => connection,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        stream.set_nonblocking(false)?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let mut reader = BufReader::new(&mut stream);
+        let mut first = String::new();
+        reader.read_line(&mut first)?;
+        let mut request_line = first.split_whitespace();
+        let method = request_line.next().unwrap().to_owned();
+        let path = request_line.next().unwrap().to_owned();
+        let leaf = path.rsplit('/').next().unwrap().to_owned();
+        let mut headers = BTreeMap::new();
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line)?;
+            if line.trim().is_empty() {
+                break;
+            }
+            let (name, value) = line.split_once(':').unwrap();
+            headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
+        }
+        assert!(headers["authorization"].starts_with("AWS4-HMAC-SHA256 "));
+        assert!(!headers.contains_key("x-amz-acl"));
+        let mut state = state.lock().unwrap();
+        state.requests.push((method.clone(), leaf.clone()));
+        let (status, length, body, metadata) = match method.as_str() {
+            "PUT" => {
+                let mut body = vec![0; headers["content-length"].parse().unwrap()];
+                reader.read_exact(&mut body)?;
+                assert_eq!(headers["x-amz-content-sha256"], crate::digest(&body));
+                if leaf == MANIFEST {
+                    let parsed = parse_index(body.as_slice())?;
+                    for (id, block) in parsed.blocks.iter().enumerate() {
+                        let key = format!(
+                            "{}{}",
+                            path.strip_suffix(MANIFEST).unwrap(),
+                            format::object_name(id)
+                        );
+                        assert_eq!(crate::digest(&state.objects[&key].0), block.sha256);
+                    }
+                }
+                if leaf == MANIFEST && state.fail_manifest {
+                    ("500 Internal Server Error", 0, Vec::new(), BTreeMap::new())
+                } else {
+                    let metadata = headers
+                        .into_iter()
+                        .filter(|(name, _)| name.starts_with("x-amz-meta-"))
+                        .collect();
+                    assert!(state.objects.insert(path, (body, metadata)).is_none());
+                    ("200 OK", 0, Vec::new(), BTreeMap::new())
+                }
+            }
+            "HEAD" | "GET" => match state.objects.get(&path) {
+                Some((bytes, metadata)) => {
+                    let body = if method == "GET" {
+                        bytes.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    ("200 OK", bytes.len(), body, metadata.clone())
+                }
+                None => ("404 Not Found", 0, Vec::new(), BTreeMap::new()),
+            },
+            _ => panic!("Méthode inattendue"),
+        };
+        write!(
+            stream,
+            "HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n"
+        )?;
+        for (name, value) in metadata {
+            write!(stream, "{name}: {value}\r\n")?;
+        }
+        write!(stream, "\r\n")?;
+        stream.write_all(&body)?;
+    }
+    Ok(())
+}
+
 #[test]
-fn durable_upload_reuses_a_put_after_lost_confirmation() -> io::Result<()> {
+fn resumed_upload_skips_confirmed_blocks_and_heads_only_ambiguous_ones() -> io::Result<()> {
     use std::sync::atomic::{AtomicBool, Ordering};
     let root = workspace()?;
-    let (source, _) = source(root.path())?;
-    let session = root.path().join("private-session");
+    let source = root.path().join("source");
+    fs::create_dir_all(&source)?;
+    // 228 bytes in 64-byte blocks: 0 and 1 in "a", 2 and 3 in "b".
+    let first: Vec<u8> = (0..128_u8).collect();
+    let second: Vec<u8> = (0..100_u8).map(|byte| byte.wrapping_mul(7)).collect();
+    fs::write(source.join("a"), &first)?;
+    fs::write(source.join("b"), &second)?;
     let listener = TcpListener::bind("127.0.0.1:0")?;
     listener.set_nonblocking(true)?;
     let endpoint = format!("http://{}", listener.local_addr()?);
+    let state = Arc::new(Mutex::new(FixtureS3 {
+        fail_manifest: true,
+        ..FixtureS3::default()
+    }));
     let stop = Arc::new(AtomicBool::new(false));
-    let shutdown = stop.clone();
-    let server = thread::spawn(move || -> io::Result<(Vec<String>, Vec<String>)> {
-        let mut objects = BTreeMap::new();
-        let mut puts = Vec::new();
-        let mut gets = Vec::new();
-        while !shutdown.load(Ordering::Acquire) {
-            let (mut stream, _) = match listener.accept() {
-                Ok(connection) => connection,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(5));
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            stream.set_nonblocking(false)?;
-            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-            let mut reader = BufReader::new(&mut stream);
-            let mut first = String::new();
-            reader.read_line(&mut first)?;
-            let mut request_line = first.split_whitespace();
-            let method = request_line.next().unwrap();
-            let path = request_line.next().unwrap().to_owned();
-            let leaf = path.rsplit('/').next().unwrap().to_owned();
-            let mut headers = BTreeMap::new();
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line)?;
-                if line.trim().is_empty() {
-                    break;
-                }
-                let (name, value) = line.split_once(':').unwrap();
-                headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
-            }
-            assert!(headers["authorization"].starts_with("AWS4-HMAC-SHA256 "));
-            assert!(!headers.contains_key("x-amz-acl"));
-            let mut metadata = BTreeMap::new();
-            let (status, bytes) = match method {
-                "PUT" => {
-                    let mut body = vec![0; headers["content-length"].parse().unwrap()];
-                    reader.read_exact(&mut body)?;
-                    assert_eq!(headers["x-amz-content-sha256"], crate::digest(&body));
-                    let initial = !puts.contains(&leaf);
-                    puts.push(leaf.clone());
-                    for (name, value) in headers {
-                        if name.starts_with("x-amz-meta-") {
-                            metadata.insert(name, value);
-                        }
-                    }
-                    if leaf == "block-000002.bin" && initial {
-                        body[0] ^= 1;
-                    }
-                    if leaf == MANIFEST {
-                        let parsed = parse_index(body.as_slice())?;
-                        assert_eq!(objects.len(), parsed.blocks.len());
-                        assert!(!String::from_utf8_lossy(&body).contains("private-session"));
-                    }
-                    objects.insert(path, (body, metadata.clone()));
-                    // The object exists on S3, but the caller gets no success response.
-                    if leaf == "block-000001.bin" && initial {
-                        ("500 Internal Server Error", Vec::new())
-                    } else {
-                        ("200 OK", Vec::new())
-                    }
-                }
-                "GET" => {
-                    gets.push(leaf);
-                    assert!(!headers.contains_key("range"));
-                    match objects.get(&path) {
-                        Some((bytes, stored)) => {
-                            metadata.clone_from(stored);
-                            ("200 OK", bytes.clone())
-                        }
-                        None => ("404 Not Found", Vec::new()),
-                    }
-                }
-                _ => panic!("Méthode inattendue"),
-            };
-            write!(
-                stream,
-                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n",
-                bytes.len()
-            )?;
-            for (name, value) in metadata {
-                write!(stream, "{name}: {value}\r\n")?;
-            }
-            write!(stream, "\r\n")?;
-            stream.write_all(&bytes)?;
-        }
-        Ok((puts, gets))
-    });
+    let server = {
+        let (state, stop) = (state.clone(), stop.clone());
+        thread::spawn(move || serve_fixture(listener, state, stop))
+    };
+    let journal = source
+        .join(EXPORT_STATE_DIRECTORY)
+        .join(EXPORT_JOURNAL_FILE);
+    let block = |index: usize| format!("/fixture-bucket/test/{}", format::object_name(index));
 
     let outcome = (|| -> io::Result<()> {
-        let make = || {
+        let upload = || -> io::Result<(String, Option<String>)> {
             S3Upload::connect(
                 &endpoint,
                 "fixture-bucket",
                 "us-east-1",
                 Credentials::new("fixture-access", "fixture-secret", None, None, "fixture"),
                 true,
-            )
+            )?
+            .upload_from_source_state(&source, "test", 64, |_, _| {}, |_, _, _, _| {})
         };
-        let first = make()?.upload_resumable(&source, "test", 64, &session);
-        let first_error = first.unwrap_err();
+        // Run 1: every block is confirmed, then publishing the manifest fails.
+        let error = upload().unwrap_err();
+        assert!(error.to_string().contains("HTTP 500"), "{error}");
+        let text = fs::read_to_string(&journal)?;
+        assert_eq!(text.lines().count(), 8);
+        assert!(!text.contains("fixture-secret") && !text.contains("fixture-access"));
+
+        // Simulated crash: blocks 2 and 3 were sent but never confirmed, block 3
+        // never reached S3, and the last journal line is torn.
+        let kept: String = text
+            .lines()
+            .filter(|line| {
+                !(line.contains("\"confirmed\"")
+                    && (line.contains("\"index\":2") || line.contains("\"index\":3")))
+            })
+            .map(|line| format!("{line}\n"))
+            .collect();
+        fs::write(&journal, format!("{kept}{{\"state\":\"confir"))?;
+        {
+            let mut state = state.lock().unwrap();
+            state.fail_manifest = false;
+            state.objects.remove(&block(3));
+        }
+
+        // A different object under an ambiguous key is never overwritten.
+        let original = {
+            let mut state = state.lock().unwrap();
+            let metadata = &mut state.objects.get_mut(&block(2)).unwrap().1;
+            let sha = metadata["x-amz-meta-sha256"].clone();
+            metadata.insert("x-amz-meta-sha256".into(), "0".repeat(64));
+            sha
+        };
+        let error = upload().unwrap_err();
+        assert!(error.to_string().contains("différent"), "{error}");
+        {
+            let mut state = state.lock().unwrap();
+            assert!(state.requests.iter().all(|(method, _)| method != "GET"));
+            state
+                .objects
+                .get_mut(&block(2))
+                .unwrap()
+                .1
+                .insert("x-amz-meta-sha256".into(), original);
+            state.requests.clear();
+        }
+
+        // Undetectable change (same size and date) in the confirmed range: accepted.
+        let modified = fs::metadata(source.join("a"))?.modified()?;
+        let file = fs::OpenOptions::new().write(true).open(source.join("a"))?;
+        file.set_len(0)?;
+        (&file).write_all(&[0xEE; 128])?;
+        file.set_modified(modified)?;
+        drop(file);
+
+        crate::SOURCE_BYTES_READ.with(|read| read.set(0));
+        let (key, warning) = upload()?;
+        assert_eq!(key, "test/manifest.json");
+        assert_eq!(warning, None);
+        // Only block 3 (36 bytes) is read again.
+        assert_eq!(crate::SOURCE_BYTES_READ.with(std::cell::Cell::get), 36);
+        assert!(!journal.exists());
         assert!(
-            first_error.to_string().contains("HTTP 500"),
-            "{first_error}"
+            !source
+                .join(EXPORT_STATE_DIRECTORY)
+                .join("export.json")
+                .exists()
         );
-        let key = make()?.upload_resumable(&source, "test", 64, &session)?;
-        assert_eq!(
-            make()?.upload_resumable(&source, "test", 64, &session)?,
-            key
-        );
-        fs::write(source.join("intro"), b"modified source")?;
-        let changed = make()?
-            .upload_resumable(&source, "test", 64, &session)
-            .unwrap_err();
-        assert!(changed.to_string().contains("source modifié"), "{changed}");
         Ok(())
     })();
     stop.store(true, Ordering::Release);
-    let (puts, gets) = server.join().expect("fixture")?;
+    server.join().expect("fixture")?;
     outcome?;
-    assert_eq!(puts.last().map(String::as_str), Some(MANIFEST));
-    assert_eq!(puts.len(), 8);
+    let state = state.lock().unwrap();
+    let requests: Vec<_> = state
+        .requests
+        .iter()
+        .map(|(method, leaf)| format!("{method} {leaf}"))
+        .collect();
     assert_eq!(
-        puts.iter()
-            .filter(|name| *name == "block-000001.bin")
-            .count(),
-        1
+        requests,
+        [
+            "HEAD manifest.json",
+            "HEAD block-000004.bin",
+            "HEAD block-000002.bin",
+            "HEAD block-000003.bin",
+            "HEAD block-000003.bin",
+            "PUT block-000003.bin",
+            "HEAD manifest.json",
+            "PUT manifest.json",
+        ]
     );
-    assert_eq!(
-        puts.iter()
-            .filter(|name| *name == "block-000002.bin")
-            .count(),
-        2
-    );
-    assert_eq!(gets.len(), 14);
+    // Confirmed blocks keep the original bytes and descriptors.
+    assert_eq!(state.objects.len(), 5);
     Ok(())
 }
