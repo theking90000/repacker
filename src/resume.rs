@@ -301,7 +301,7 @@ pub(crate) fn restore_streaming(
         _ => {}
     }
 
-    prepare_tree(work.path(), manifest, |done| {
+    prepare_tree(work.path(), manifest, saved_id.is_none(), |done| {
         prepare(RestorePreparation::Create {
             done,
             total: entries,
@@ -546,6 +546,7 @@ fn remove_restore_journal(journal: DirectoryChain, lock: File) -> io::Result<()>
 fn prepare_tree(
     root: &Path,
     manifest: &Manifest,
+    fresh: bool,
     mut progress: impl FnMut(usize),
 ) -> io::Result<()> {
     let mut done = 0;
@@ -567,7 +568,11 @@ fn prepare_tree(
         let output = open_writable(&path, true)?;
         if output.metadata()?.len() != entry.length {
             output.set_len(entry.length)?;
-            output.sync_all()?;
+            // Fresh nonempty files are flushed as their data is written, before
+            // the corresponding block can enter the journal.
+            if !fresh || entry.length == 0 {
+                output.sync_all()?;
+            }
         } else if entry.length == 0 {
             output.sync_all()?;
         }
