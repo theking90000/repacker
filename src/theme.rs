@@ -28,9 +28,9 @@ impl ThemeChoice {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::System => "Thème : Windows",
-            Self::Light => "Thème : clair",
-            Self::Dark => "Thème : sombre",
+            Self::System => tr!("Thème : Windows", "Theme: Windows"),
+            Self::Light => tr!("Thème : clair", "Theme: light"),
+            Self::Dark => tr!("Thème : sombre", "Theme: dark"),
         }
     }
 
@@ -201,6 +201,7 @@ pub mod icon {
     pub const THEME: char = '\u{E790}';
     pub const SUN: char = '\u{E706}';
     pub const MOON: char = '\u{E708}';
+    pub const LANGUAGE: char = '\u{F2B7}';
     pub const LOCK: char = '\u{E72E}';
 }
 

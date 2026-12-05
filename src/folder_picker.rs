@@ -10,9 +10,9 @@ use windows_sys::Win32::{
 
 pub fn select(parent: bool) -> Option<PathBuf> {
     let title = if parent {
-        "Choisir le dossier parent"
+        tr!("Choisir le dossier parent", "Choose the parent folder")
     } else {
-        "Choisir le dossier source"
+        tr!("Choisir le dossier source", "Choose the source folder")
     };
     let title: Vec<u16> = title.encode_utf16().chain([0]).collect();
     let mut display = [0u16; 260];

@@ -1,5 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+#[macro_use]
+mod i18n;
 mod folder_picker;
 mod s3_config;
 mod theme;
@@ -50,14 +52,26 @@ enum TransferKind {
 impl TransferKind {
     fn steps(self) -> &'static [&'static str] {
         match self {
-            Self::Export => &["Indexation", "Envoi", "Vérification du lien"],
-            Self::Restore => &[
-                "Manifeste",
-                "Préparation",
-                "Reprise",
-                "Transfert",
-                "Publication",
-            ],
+            Self::Export => tr!(
+                &["Indexation", "Envoi", "Vérification du lien"],
+                &["Indexing", "Upload", "Link check"]
+            ),
+            Self::Restore => tr!(
+                &[
+                    "Manifeste",
+                    "Préparation",
+                    "Reprise",
+                    "Transfert",
+                    "Publication"
+                ],
+                &[
+                    "Manifest",
+                    "Preparation",
+                    "Resume",
+                    "Transfer",
+                    "Publication"
+                ]
+            ),
         }
     }
 }
@@ -72,6 +86,7 @@ struct Settings {
     manifest_url: String,
     destination: String,
     theme: ThemeChoice,
+    language: i18n::LanguageChoice,
 }
 
 enum Event {
@@ -184,8 +199,9 @@ impl App {
         let mut config_status = None;
         let config_path = path
             .map_err(|error| {
-                config_status = Some(format!(
-                    "Emplacement de la configuration indisponible : {error}"
+                config_status = Some(trf!(
+                    "Emplacement de la configuration indisponible : {error}",
+                    "Configuration location unavailable: {error}"
                 ));
             })
             .ok();
@@ -202,8 +218,9 @@ impl App {
             ),
             Some(Err(error)) => {
                 config_blocked = true;
-                config_status = Some(format!(
-                    "Configuration illisible, fichier conservé : {error}. La saisie en mémoire reste disponible."
+                config_status = Some(trf!(
+                    "Configuration illisible, fichier conservé : {error}. La saisie en mémoire reste disponible.",
+                    "Unreadable configuration, file kept: {error}. You can still enter settings in memory."
                 ));
                 (Settings::default(), Vec::new(), None, None)
             }
@@ -275,13 +292,20 @@ impl App {
                 self.config_snapshot = Some(bytes);
                 self.toasts.push(
                     Severity::Success,
-                    format!("Configuration enregistrée : {}", path.display()),
+                    trf!(
+                        "Configuration enregistrée : {}",
+                        "Configuration saved: {}",
+                        path.display()
+                    ),
                 );
             }
             Err(error) => {
                 self.toasts.push(
                     Severity::Error,
-                    format!("Enregistrement impossible : {error}. La saisie reste en mémoire."),
+                    trf!(
+                        "Enregistrement impossible : {error}. La saisie reste en mémoire.",
+                        "Could not save: {error}. Your entries remain in memory."
+                    ),
                 );
             }
         }
@@ -295,7 +319,11 @@ impl App {
                 .selected_connection
                 .and_then(|index| self.connections.get(index))
             else {
-                self.message = "Sélectionnez une connexion S3 pour exporter.".into();
+                self.message = tr!(
+                    "Sélectionnez une connexion S3 pour exporter.",
+                    "Select an S3 connection to export."
+                )
+                .into();
                 self.toasts.push(Severity::Warning, self.message.clone());
                 return;
             };
@@ -327,14 +355,15 @@ impl App {
         self.restore_control = restore_control.clone();
         self.confirm_restore_cancel = false;
         self.message = if export {
-            format!(
+            trf!(
                 "Préparation de l’export…\nÉtat de reprise : {}",
+                "Preparing the export…\nResume state: {}",
                 Path::new(settings.source.trim())
                     .join(EXPORT_STATE_DIRECTORY)
                     .display()
             )
         } else {
-            "Lecture du manifeste…".into()
+            tr!("Lecture du manifeste…", "Reading the manifest…").into()
         }
         .into();
         thread::spawn(move || {
@@ -366,7 +395,7 @@ impl App {
                             {
                                 let (done, total) = confirmed.get();
                                 report(Event::Progress {
-                                    message: "Restauration",
+                                    message: tr!("Restauration", "Restore"),
                                     done,
                                     total,
                                     written: Some(written.get()),
@@ -402,13 +431,18 @@ impl App {
                             };
                             let (message, progress, force) = match phase {
                                 RestorePreparation::Create { done, total } => (
-                                    "Préparation des fichiers · création".into(),
-                                    Some((done, total, "entrées")),
+                                    tr!(
+                                        "Préparation des fichiers · création",
+                                        "Preparing files · creating entries"
+                                    )
+                                    .into(),
+                                    Some((done, total, tr!("entrées", "entries"))),
                                     done == 0 || done == total,
                                 ),
                                 RestorePreparation::CheckTree { done, finished } => (
-                                    format!(
-                                        "Préparation des fichiers · vérification de l’arborescence · {done} entrées recensées"
+                                    trf!(
+                                        "Préparation des fichiers · vérification de l’arborescence · {done} entrées recensées",
+                                        "Preparing files · checking the tree · {done} entries found"
                                     ),
                                     None,
                                     done == 0 || finished,
@@ -418,8 +452,9 @@ impl App {
                                     total,
                                     finished,
                                 } => (
-                                    "Vérification de la reprise".into(),
-                                    Some((done, total, "blocs vérifiés")),
+                                    tr!("Vérification de la reprise", "Checking resume state")
+                                        .into(),
+                                    Some((done, total, tr!("blocs vérifiés", "blocks checked"))),
                                     done == 0 || finished,
                                 ),
                             };
@@ -471,7 +506,7 @@ impl App {
                     at,
                 }) => {
                     self.message = message.into();
-                    self.progress = Some((done, total, "blocs"));
+                    self.progress = Some((done, total, tr!("blocs", "blocks")));
                     self.step = if written.is_some() { 3 } else { 1 };
                     self.done_start.get_or_insert(done);
                     self.restore_written = written;
@@ -498,18 +533,32 @@ impl App {
                 }) => {
                     self.message = match &access_error {
                         Some(error) => {
-                            format!("Export enregistré. Accès public non vérifié ({error}).\n{key}")
+                            trf!(
+                                "Export enregistré. Accès public non vérifié ({error}).\n{key}",
+                                "Export saved. Public access not verified ({error}).\n{key}"
+                            )
                         }
-                        None => format!("Export terminé. Accès public vérifié.\n{key}"),
+                        None => trf!(
+                            "Export terminé. Accès public vérifié.\n{key}",
+                            "Export completed. Public access verified.\n{key}"
+                        ),
                     };
                     if let Some(warning) = cleanup_warning {
-                        self.message
-                            .push_str(&format!("\nPlan de reprise conservé : {warning}"));
+                        self.message.push_str(&trf!(
+                            "\nPlan de reprise conservé : {warning}",
+                            "\nResume plan kept: {warning}"
+                        ));
                     }
                     self.outcome = Some(if access_error.is_none() {
-                        (Severity::Success, "Export terminé")
+                        (Severity::Success, tr!("Export terminé", "Export completed"))
                     } else {
-                        (Severity::Warning, "Export enregistré, lien non vérifié")
+                        (
+                            Severity::Warning,
+                            tr!(
+                                "Export enregistré, lien non vérifié",
+                                "Export saved, link not verified"
+                            ),
+                        )
                     });
                     self.link = Some((url, access_error.is_none()));
                     self.receiver = None;
@@ -517,33 +566,50 @@ impl App {
                 }
                 Ok(Event::Restored(cleanup_warning)) => {
                     self.message = if let Some(error) = cleanup_warning {
-                        format!(
-                            "Restauration terminée. Les fichiers sont prêts, mais il reste un résidu du journal : {error}"
+                        trf!(
+                            "Restauration terminée. Les fichiers sont prêts, mais il reste un résidu du journal : {error}",
+                            "Restore completed. The files are ready, but part of the journal remains: {error}"
                         )
                     } else {
-                        "Restauration terminée.".into()
+                        tr!("Restauration terminée.", "Restore completed.").into()
                     };
-                    self.outcome = Some((Severity::Success, "Restauration terminée"));
+                    self.outcome = Some((
+                        Severity::Success,
+                        tr!("Restauration terminée", "Restore completed"),
+                    ));
                     self.receiver = None;
                     break;
                 }
                 Ok(Event::RestoreCancelled) => {
-                    self.message =
-                        "Restauration annulée. Données partielles et journal supprimés.".into();
-                    self.outcome = Some((Severity::Warning, "Restauration annulée"));
+                    self.message = tr!(
+                        "Restauration annulée. Données partielles et journal supprimés.",
+                        "Restore cancelled. Partial data and journal deleted."
+                    )
+                    .into();
+                    self.outcome = Some((
+                        Severity::Warning,
+                        tr!("Restauration annulée", "Restore cancelled"),
+                    ));
                     self.receiver = None;
                     break;
                 }
                 Ok(Event::Error(error)) => {
-                    self.message = format!("Erreur : {error}");
-                    self.outcome = Some((Severity::Error, "Le transfert a échoué"));
+                    self.message = trf!("Erreur : {error}", "Error: {error}");
+                    self.outcome = Some((
+                        Severity::Error,
+                        tr!("Le transfert a échoué", "The transfer failed"),
+                    ));
                     self.receiver = None;
                     break;
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.message = "Le transfert s’est arrêté.".into();
-                    self.outcome = Some((Severity::Error, "Le transfert s’est arrêté"));
+                    self.message =
+                        tr!("Le transfert s’est arrêté.", "The transfer stopped.").into();
+                    self.outcome = Some((
+                        Severity::Error,
+                        tr!("Le transfert s’est arrêté", "The transfer stopped"),
+                    ));
                     self.receiver = None;
                     break;
                 }
@@ -593,9 +659,12 @@ impl App {
                                 .color(p.text),
                         );
                         ui.label(
-                            egui::RichText::new("Export et restauration S3")
-                                .size(11.5)
-                                .color(p.text_secondary),
+                            egui::RichText::new(tr!(
+                                "Export et restauration S3",
+                                "S3 export and restore"
+                            ))
+                            .size(11.5)
+                            .color(p.text_secondary),
                         );
                     });
                 });
@@ -609,15 +678,25 @@ impl App {
                     }
                 });
                 let items = [
-                    (Page::Export, icon::UPLOAD, "Exporter", None),
-                    (Page::Restore, icon::DOWNLOAD, "Restaurer", None),
+                    (Page::Export, icon::UPLOAD, tr!("Exporter", "Export"), None),
+                    (
+                        Page::Restore,
+                        icon::DOWNLOAD,
+                        tr!("Restaurer", "Restore"),
+                        None,
+                    ),
                     (
                         Page::Transfers,
                         icon::SYNC,
-                        "Transferts",
+                        tr!("Transferts", "Transfers"),
                         self.running().then(|| fraction.unwrap_or(0.0)),
                     ),
-                    (Page::Connections, icon::SERVER, "Connexions", None),
+                    (
+                        Page::Connections,
+                        icon::SERVER,
+                        tr!("Connexions", "Connections"),
+                        None,
+                    ),
                 ];
                 let mut selected_rect = None;
                 for (page, glyph, label, badge) in items {
@@ -634,9 +713,23 @@ impl App {
                     widgets::nav_pill(ui, rect);
                 }
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                    let language = self.settings.language;
+                    if widgets::nav_item(ui, icon::LANGUAGE, language.label(), false, None)
+                        .on_hover_text(tr!(
+                            "Basculer entre la langue de Windows, l’anglais et le français",
+                            "Switch between the Windows language, English and French"
+                        ))
+                        .clicked()
+                    {
+                        self.settings.language = language.next();
+                        self.settings.language.apply();
+                    }
                     let choice = self.settings.theme;
                     if widgets::nav_item(ui, choice.icon(), choice.label(), false, None)
-                        .on_hover_text("Basculer entre le thème de Windows, clair et sombre")
+                        .on_hover_text(tr!(
+                            "Basculer entre le thème de Windows, clair et sombre",
+                            "Switch between the Windows, light and dark themes"
+                        ))
                         .clicked()
                     {
                         self.settings.theme = choice.next();
@@ -645,11 +738,18 @@ impl App {
                     let can_save =
                         !self.running() && self.config_path.is_some() && !self.config_blocked;
                     ui.add_enabled_ui(can_save, |ui| {
-                        if widgets::nav_item(ui, icon::SAVE, "Enregistrer", false, None)
-                            .on_hover_text(
-                                "Enregistre les réglages et les connexions à côté de l’exécutable",
-                            )
-                            .clicked()
+                        if widgets::nav_item(
+                            ui,
+                            icon::SAVE,
+                            tr!("Enregistrer", "Save"),
+                            false,
+                            None,
+                        )
+                        .on_hover_text(tr!(
+                            "Enregistre les réglages et les connexions à côté de l’exécutable",
+                            "Saves settings and connections next to the executable"
+                        ))
+                        .clicked()
                         {
                             self.save_configuration();
                         }
@@ -663,7 +763,7 @@ impl App {
         let name = self
             .selected_connection
             .and_then(|index| self.connections.get(index))
-            .map_or("Aucune connexion", |connection| {
+            .map_or(tr!("Aucune connexion", "No connection"), |connection| {
                 connection.target.name.as_str()
             });
         egui::ComboBox::from_id_salt(id)
@@ -683,25 +783,41 @@ impl App {
     fn export(&mut self, ui: &mut egui::Ui) {
         widgets::page_header(
             ui,
-            "Exporter",
-            "Envoyez un dossier vers un stockage S3 et obtenez un lien de restauration public.",
+            tr!("Exporter", "Export"),
+            tr!(
+                "Envoyez un dossier vers un stockage S3 et obtenez un lien de restauration public.",
+                "Upload a folder to S3 storage and get a public restore link."
+            ),
         );
         card(ui, |ui| {
             card_title(
                 ui,
                 icon::CLOUD,
                 "Destination",
-                "Connexion S3 utilisée pour l’envoi",
+                tr!(
+                    "Connexion S3 utilisée pour l’envoi",
+                    "S3 connection used for the upload"
+                ),
             );
             if self.connections.is_empty() {
                 info_bar(
                     ui,
                     Severity::Info,
-                    "Aucune connexion",
-                    "Créez une connexion S3 pour pouvoir exporter.",
+                    tr!("Aucune connexion", "No connection"),
+                    tr!(
+                        "Créez une connexion S3 pour pouvoir exporter.",
+                        "Create an S3 connection to be able to export."
+                    ),
                 );
                 ui.add_space(size::S);
-                if button(ui, Kind::Accent, Some(icon::ADD), "Créer une connexion").clicked() {
+                if button(
+                    ui,
+                    Kind::Accent,
+                    Some(icon::ADD),
+                    tr!("Créer une connexion", "Create a connection"),
+                )
+                .clicked()
+                {
                     self.connection_draft = Some((None, S3Connection::default()));
                     self.go(Page::Connections);
                 }
@@ -712,7 +828,7 @@ impl App {
                         ui,
                         Kind::Standard,
                         Some(icon::SERVER),
-                        "Gérer les connexions",
+                        tr!("Gérer les connexions", "Manage connections"),
                     )
                     .clicked()
                     {
@@ -732,37 +848,48 @@ impl App {
                 ui,
                 icon::FOLDER,
                 "Source",
-                "Dossier à envoyer et emplacement dans le bucket",
+                tr!(
+                    "Dossier à envoyer et emplacement dans le bucket",
+                    "Folder to upload and location in the bucket"
+                ),
             );
             widgets::folder_field(
                 ui,
-                "Dossier source",
+                tr!("Dossier source", "Source folder"),
                 &mut self.settings.source,
-                "C:\\Données\\Projet",
+                tr!("C:\\Données\\Projet", "C:\\Data\\Project"),
                 || folder_picker::select(false).map(|folder| folder.to_string_lossy().into_owned()),
             );
             widgets::text_field(
                 ui,
-                "Préfixe S3 (facultatif)",
+                tr!("Préfixe S3 (facultatif)", "S3 prefix (optional)"),
                 &mut self.settings.prefix,
-                "sauvegardes/projet",
+                tr!("sauvegardes/projet", "backups/project"),
                 false,
             );
             let prefix = self.settings.prefix.trim().trim_matches('/');
             caption(
                 ui,
                 if prefix.is_empty() {
-                    "Le manifeste sera publié à la racine du bucket : manifest.json".to_owned()
+                    tr!(
+                        "Le manifeste sera publié à la racine du bucket : manifest.json",
+                        "The manifest will be published at the bucket root: manifest.json"
+                    )
+                    .to_owned()
                 } else {
-                    format!("Le manifeste sera publié à {prefix}/manifest.json")
+                    trf!(
+                        "Le manifeste sera publié à {prefix}/manifest.json",
+                        "The manifest will be published at {prefix}/manifest.json"
+                    )
                 },
             );
             let source = self.settings.source.trim();
             if !source.is_empty() {
                 caption(
                     ui,
-                    format!(
+                    trf!(
                         "État de reprise : {}",
+                        "Resume state: {}",
                         Path::new(source).join(EXPORT_STATE_DIRECTORY).display()
                     ),
                 );
@@ -773,7 +900,12 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled_ui(ready, |ui| {
-                    button(ui, Kind::Accent, Some(icon::UPLOAD), "Exporter / reprendre")
+                    button(
+                        ui,
+                        Kind::Accent,
+                        Some(icon::UPLOAD),
+                        tr!("Exporter / reprendre", "Export / resume"),
+                    )
                 })
                 .inner
                 .clicked()
@@ -781,7 +913,13 @@ impl App {
                 self.launch(ui.ctx(), true);
             }
             if !ready {
-                caption(ui, "Choisissez une connexion et un dossier source.");
+                caption(
+                    ui,
+                    tr!(
+                        "Choisissez une connexion et un dossier source.",
+                        "Choose a connection and a source folder."
+                    ),
+                );
             }
         });
     }
@@ -789,19 +927,25 @@ impl App {
     fn restore(&mut self, ui: &mut egui::Ui) {
         widgets::page_header(
             ui,
-            "Restaurer",
-            "Reconstituez un dossier à partir d’un lien public, sans clé d’accès.",
+            tr!("Restaurer", "Restore"),
+            tr!(
+                "Reconstituez un dossier à partir d’un lien public, sans clé d’accès.",
+                "Rebuild a folder from a public link, without access keys."
+            ),
         );
         card(ui, |ui| {
             card_title(
                 ui,
                 icon::LINK,
-                "Lien de l’export",
-                "URL HTTPS du manifeste publiée par l’export",
+                tr!("Lien de l’export", "Export link"),
+                tr!(
+                    "URL HTTPS du manifeste publiée par l’export",
+                    "HTTPS URL of the manifest published by the export"
+                ),
             );
             widgets::text_field(
                 ui,
-                "URL du manifeste",
+                tr!("URL du manifeste", "Manifest URL"),
                 &mut self.settings.manifest_url,
                 "https://…/manifest.json",
                 false,
@@ -812,17 +956,20 @@ impl App {
                 ui,
                 icon::FOLDER,
                 "Destination",
-                "Nouveau dossier où reconstituer les fichiers",
+                tr!(
+                    "Nouveau dossier où reconstituer les fichiers",
+                    "New folder to rebuild the files in"
+                ),
             );
             widgets::folder_field(
                 ui,
-                "Nouveau dossier de destination",
+                tr!("Nouveau dossier de destination", "New destination folder"),
                 &mut self.settings.destination,
-                "D:\\Restauration\\Projet",
+                tr!("D:\\Restauration\\Projet", "D:\\Restore\\Project"),
                 || {
                     folder_picker::select(true).map(|folder| {
                         folder
-                            .join("NetworkRepacker-restaure")
+                            .join(tr!("NetworkRepacker-restaure", "NetworkRepacker-restored"))
                             .to_string_lossy()
                             .into_owned()
                     })
@@ -830,7 +977,10 @@ impl App {
             );
             caption(
                 ui,
-                "Un dossier existant n’est jamais écrasé. La restauration peut être mise en pause et reprise.",
+                tr!(
+                    "Un dossier existant n’est jamais écrasé. La restauration peut être mise en pause et reprise.",
+                    "An existing folder is never overwritten. The restore can be paused and resumed."
+                ),
             );
         });
         ui.add_space(size::XS);
@@ -843,7 +993,7 @@ impl App {
                         ui,
                         Kind::Accent,
                         Some(icon::DOWNLOAD),
-                        "Restaurer / reprendre",
+                        tr!("Restaurer / reprendre", "Restore / resume"),
                     )
                 })
                 .inner
@@ -854,7 +1004,10 @@ impl App {
             if !ready {
                 caption(
                     ui,
-                    "Renseignez l’URL du manifeste et le dossier de destination.",
+                    tr!(
+                        "Renseignez l’URL du manifeste et le dossier de destination.",
+                        "Enter the manifest URL and the destination folder."
+                    ),
                 );
             }
         });
@@ -864,15 +1017,25 @@ impl App {
         let p = palette(ui.ctx());
         widgets::page_header(
             ui,
-            "Connexions",
-            "Comptes S3 utilisés pour l’export. Les clés sont chiffrées pour votre session Windows.",
+            tr!("Connexions", "Connections"),
+            tr!(
+                "Comptes S3 utilisés pour l’export. Les clés sont chiffrées pour votre session Windows.",
+                "S3 accounts used for exports. Keys are encrypted for your Windows session."
+            ),
         );
         if let Some(status) = &self.config_status {
             info_bar(ui, Severity::Warning, "Configuration", status);
             ui.add_space(size::M);
         }
         ui.horizontal_wrapped(|ui| {
-            if button(ui, Kind::Accent, Some(icon::ADD), "Nouvelle connexion").clicked() {
+            if button(
+                ui,
+                Kind::Accent,
+                Some(icon::ADD),
+                tr!("Nouvelle connexion", "New connection"),
+            )
+            .clicked()
+            {
                 self.connection_draft = Some((None, S3Connection::default()));
                 self.connection_error = None;
             }
@@ -883,7 +1046,7 @@ impl App {
                         ui,
                         Kind::Standard,
                         Some(icon::SAVE),
-                        "Enregistrer la configuration",
+                        tr!("Enregistrer la configuration", "Save configuration"),
                     )
                 })
                 .inner
@@ -894,7 +1057,10 @@ impl App {
         });
         caption(
             ui,
-            "Les changements restent en mémoire jusqu’à l’enregistrement de la configuration.",
+            tr!(
+                "Les changements restent en mémoire jusqu’à l’enregistrement de la configuration.",
+                "Changes stay in memory until the configuration is saved."
+            ),
         );
         ui.add_space(size::M);
         if self.connections.is_empty() {
@@ -907,13 +1073,16 @@ impl App {
                             .color(p.text_secondary),
                     );
                     ui.label(
-                        egui::RichText::new("Aucune connexion")
+                        egui::RichText::new(tr!("Aucune connexion", "No connection"))
                             .font(semibold(16.0))
                             .color(p.text),
                     );
                     caption(
                         ui,
-                        "Ajoutez un endpoint, un bucket et des clés d’accès pour commencer.",
+                        tr!(
+                            "Ajoutez un endpoint, un bucket et des clés d’accès pour commencer.",
+                            "Add an endpoint, a bucket and access keys to get started."
+                        ),
                     );
                     ui.add_space(size::L);
                 });
@@ -935,15 +1104,22 @@ impl App {
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     widgets::right_row(ui, 40.0, |ui| {
-                        if widgets::icon_button(ui, icon::DELETE, "Supprimer…").clicked() {
+                        if widgets::icon_button(ui, icon::DELETE, tr!("Supprimer…", "Delete…"))
+                            .clicked()
+                        {
                             action = Some((index, 2));
                         }
-                        if widgets::icon_button(ui, icon::EDIT, "Modifier").clicked() {
+                        if widgets::icon_button(ui, icon::EDIT, tr!("Modifier", "Edit")).clicked() {
                             action = Some((index, 1));
                         }
                         if selected {
-                            widgets::pill(ui, "Sélectionnée", p.accent, p.accent_soft);
-                        } else if button(ui, Kind::Subtle, None, "Utiliser").clicked() {
+                            widgets::pill(
+                                ui,
+                                tr!("Sélectionnée", "Selected"),
+                                p.accent,
+                                p.accent_soft,
+                            );
+                        } else if button(ui, Kind::Subtle, None, tr!("Utiliser", "Use")).clicked() {
                             action = Some((index, 0));
                         }
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -1003,26 +1179,38 @@ impl App {
             let mut close = false;
             let modal = dialog(ctx, "delete-connection", |ui| {
                 ui.label(
-                    egui::RichText::new(format!("Supprimer « {name} » ?"))
+                    egui::RichText::new(trf!("Supprimer « {name} » ?", "Delete “{name}”?"))
                         .font(semibold(20.0))
                         .color(p.text),
                 );
                 ui.add_space(size::S);
-                ui.label("La connexion sera retirée de la liste. Enregistrez la configuration pour rendre la suppression définitive.");
+                ui.label(tr!("La connexion sera retirée de la liste. Enregistrez la configuration pour rendre la suppression définitive.", "The connection will be removed from the list. Save the configuration to make the deletion permanent."));
                 ui.add_space(size::L);
                 dialog_buttons(ui, |ui| {
-                    if button(ui, Kind::Standard, None, "Annuler").clicked() {
+                    if button(ui, Kind::Standard, None, tr!("Annuler", "Cancel")).clicked() {
                         close = true;
                     }
-                    if button(ui, Kind::Danger, Some(icon::DELETE), "Supprimer").clicked() {
+                    if button(
+                        ui,
+                        Kind::Danger,
+                        Some(icon::DELETE),
+                        tr!("Supprimer", "Delete"),
+                    )
+                    .clicked()
+                    {
                         self.connections.remove(index);
                         self.selected_connection = if self.connections.is_empty() {
                             None
                         } else {
                             Some(index.min(self.connections.len() - 1))
                         };
-                        self.toasts
-                            .push(Severity::Info, format!("Connexion « {name} » supprimée."));
+                        self.toasts.push(
+                            Severity::Info,
+                            trf!(
+                                "Connexion « {name} » supprimée.",
+                                "Connection “{name}” deleted."
+                            ),
+                        );
                         close = true;
                     }
                 });
@@ -1035,9 +1223,9 @@ impl App {
             return;
         };
         let title = if editing.is_some() {
-            "Modifier la connexion"
+            tr!("Modifier la connexion", "Edit connection")
         } else {
-            "Nouvelle connexion"
+            tr!("Nouvelle connexion", "New connection")
         };
         let mut apply = false;
         let mut cancel = false;
@@ -1054,14 +1242,14 @@ impl App {
                 .show(ui, |ui| {
                     widgets::text_field(
                         ui,
-                        "Nom",
+                        tr!("Nom", "Name"),
                         &mut connection.target.name,
-                        "Mon stockage",
+                        tr!("Mon stockage", "My storage"),
                         false,
                     );
                     ui.add_space(size::S);
                     ui.label(
-                        egui::RichText::new("Stockage")
+                        egui::RichText::new(tr!("Stockage", "Storage"))
                             .font(semibold(14.0))
                             .color(p.text),
                     );
@@ -1069,7 +1257,7 @@ impl App {
                         ui,
                         "Endpoint S3 (HTTPS)",
                         &mut connection.target.endpoint,
-                        "https://s3.exemple.com",
+                        tr!("https://s3.exemple.com", "https://s3.example.com"),
                         false,
                     );
                     ui.columns(2, |columns| {
@@ -1077,12 +1265,12 @@ impl App {
                             &mut columns[0],
                             "Bucket",
                             &mut connection.target.bucket,
-                            "mon-bucket",
+                            tr!("mon-bucket", "my-bucket"),
                             false,
                         );
                         widgets::text_field(
                             &mut columns[1],
-                            "Région",
+                            tr!("Région", "Region"),
                             &mut connection.target.region,
                             "us-east-1",
                             false,
@@ -1090,9 +1278,15 @@ impl App {
                     });
                     widgets::text_field(
                         ui,
-                        "URL publique du bucket (facultative)",
+                        tr!(
+                            "URL publique du bucket (facultative)",
+                            "Public bucket URL (optional)"
+                        ),
                         &mut connection.target.public_base,
-                        "https://public.exemple.com/mon-bucket",
+                        tr!(
+                            "https://public.exemple.com/mon-bucket",
+                            "https://public.example.com/my-bucket"
+                        ),
                         false,
                     );
                     ui.add_space(size::S);
@@ -1103,7 +1297,7 @@ impl App {
                                 .color(p.text_secondary),
                         );
                         ui.label(
-                            egui::RichText::new("Identifiants")
+                            egui::RichText::new(tr!("Identifiants", "Credentials"))
                                 .font(semibold(14.0))
                                 .color(p.text),
                         );
@@ -1118,7 +1312,7 @@ impl App {
                     );
                     widgets::text_field(
                         ui,
-                        "Jeton de session (facultatif)",
+                        tr!("Jeton de session (facultatif)", "Session token (optional)"),
                         &mut connection.keys.token,
                         "",
                         true,
@@ -1130,19 +1324,31 @@ impl App {
             }
             ui.add_space(size::L);
             dialog_buttons(ui, |ui| {
-                cancel = button(ui, Kind::Standard, None, "Annuler").clicked();
-                apply = button(ui, Kind::Accent, Some(icon::CHECK), "Appliquer").clicked();
+                cancel = button(ui, Kind::Standard, None, tr!("Annuler", "Cancel")).clicked();
+                apply = button(
+                    ui,
+                    Kind::Accent,
+                    Some(icon::CHECK),
+                    tr!("Appliquer", "Apply"),
+                )
+                .clicked();
             });
         });
         if apply {
             let (index, connection) = self.connection_draft.as_mut().unwrap();
             let name = connection.target.name.trim().to_owned();
             let result = if name.is_empty() {
-                Err(io::Error::other("Renseignez le nom de la connexion."))
+                Err(io::Error::other(tr!(
+                    "Renseignez le nom de la connexion.",
+                    "Enter a connection name."
+                )))
             } else if self.connections.iter().enumerate().any(|(i, other)| {
                 Some(i) != *index && other.target.name.eq_ignore_ascii_case(&name)
             }) {
-                Err(io::Error::other("Ce nom de connexion est déjà utilisé."))
+                Err(io::Error::other(tr!(
+                    "Ce nom de connexion est déjà utilisé.",
+                    "This connection name is already in use."
+                )))
             } else {
                 validate_connection(connection)
             };
@@ -1161,7 +1367,10 @@ impl App {
                     self.connection_error = None;
                     self.toasts.push(
                         Severity::Success,
-                        "Connexion appliquée. Pensez à enregistrer la configuration.",
+                        tr!(
+                            "Connexion appliquée. Pensez à enregistrer la configuration.",
+                            "Connection applied. Remember to save the configuration."
+                        ),
                     );
                 }
                 Err(error) => self.connection_error = Some(error.to_string()),
@@ -1204,8 +1413,11 @@ impl App {
         let Some(kind) = self.kind else {
             widgets::page_header(
                 ui,
-                "Transferts",
-                "Suivez l’avancement des exports et des restaurations.",
+                tr!("Transferts", "Transfers"),
+                tr!(
+                    "Suivez l’avancement des exports et des restaurations.",
+                    "Follow the progress of exports and restores."
+                ),
             );
             card(ui, |ui| {
                 ui.vertical_centered(|ui| {
@@ -1223,24 +1435,42 @@ impl App {
                     );
                     ui.add_space(size::S);
                     ui.label(
-                        egui::RichText::new("Aucun transfert en cours")
-                            .font(semibold(17.0))
-                            .color(p.text),
+                        egui::RichText::new(tr!(
+                            "Aucun transfert en cours",
+                            "No transfer in progress"
+                        ))
+                        .font(semibold(17.0))
+                        .color(p.text),
                     );
                     caption(
                         ui,
-                        "Lancez un export ou une restauration pour suivre sa progression ici.",
+                        tr!(
+                            "Lancez un export ou une restauration pour suivre sa progression ici.",
+                            "Start an export or a restore to follow its progress here."
+                        ),
                     );
                     ui.add_space(size::M);
                     ui.horizontal(|ui| {
                         let width = 300.0;
                         ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
-                        if button(ui, Kind::Accent, Some(icon::UPLOAD), "Exporter un dossier")
-                            .clicked()
+                        if button(
+                            ui,
+                            Kind::Accent,
+                            Some(icon::UPLOAD),
+                            tr!("Exporter un dossier", "Export a folder"),
+                        )
+                        .clicked()
                         {
                             self.go(Page::Export);
                         }
-                        if button(ui, Kind::Standard, Some(icon::DOWNLOAD), "Restaurer").clicked() {
+                        if button(
+                            ui,
+                            Kind::Standard,
+                            Some(icon::DOWNLOAD),
+                            tr!("Restaurer", "Restore"),
+                        )
+                        .clicked()
+                        {
                             self.go(Page::Restore);
                         }
                     });
@@ -1275,15 +1505,31 @@ impl App {
             None => StepState::Running,
         };
         let (title, subtitle) = match (kind, running) {
-            (TransferKind::Export, true) => ("Export en cours", "Envoi du dossier vers S3"),
-            (TransferKind::Restore, true) => (
-                "Restauration en cours",
-                "Téléchargement et reconstitution du dossier",
+            (TransferKind::Export, true) => (
+                tr!("Export en cours", "Export in progress"),
+                tr!("Envoi du dossier vers S3", "Uploading the folder to S3"),
             ),
-            (TransferKind::Export, false) => ("Export", "Dernier export de cette session"),
-            (TransferKind::Restore, false) => {
-                ("Restauration", "Dernière restauration de cette session")
-            }
+            (TransferKind::Restore, true) => (
+                tr!("Restauration en cours", "Restore in progress"),
+                tr!(
+                    "Téléchargement et reconstitution du dossier",
+                    "Downloading and rebuilding the folder"
+                ),
+            ),
+            (TransferKind::Export, false) => (
+                "Export",
+                tr!(
+                    "Dernier export de cette session",
+                    "Last export of this session"
+                ),
+            ),
+            (TransferKind::Restore, false) => (
+                tr!("Restauration", "Restore"),
+                tr!(
+                    "Dernière restauration de cette session",
+                    "Last restore of this session"
+                ),
+            ),
         };
         widgets::page_header(ui, title, subtitle);
 
@@ -1301,11 +1547,17 @@ impl App {
                 card_title(
                     ui,
                     icon::LINK,
-                    "Lien de restauration",
+                    tr!("Lien de restauration", "Restore link"),
                     if verified {
-                        "Accès public vérifié : partagez ce lien avec le destinataire."
+                        tr!(
+                            "Accès public vérifié : partagez ce lien avec le destinataire.",
+                            "Public access verified: share this link with the recipient."
+                        )
                     } else {
-                        "Accès public non vérifié : contrôlez les droits du bucket avant de partager."
+                        tr!(
+                            "Accès public non vérifié : contrôlez les droits du bucket avant de partager.",
+                            "Public access not verified: check the bucket permissions before sharing."
+                        )
                     },
                 );
                 widgets::right_row(ui, size::CONTROL_HEIGHT, |ui| {
@@ -1313,17 +1565,22 @@ impl App {
                         .copied_at
                         .is_some_and(|at| at.elapsed() < Duration::from_secs(2));
                     let (glyph, label) = if copied {
-                        (icon::CHECK, "Copié")
+                        (icon::CHECK, tr!("Copié", "Copied"))
                     } else if verified {
-                        (icon::COPY, "Copier le lien")
+                        (icon::COPY, tr!("Copier le lien", "Copy link"))
                     } else {
-                        (icon::COPY, "Copier l’URL")
+                        (icon::COPY, tr!("Copier l’URL", "Copy URL"))
                     };
                     if button(ui, Kind::Accent, Some(glyph), label).clicked() {
                         ui.ctx().copy_text(url.clone());
                         self.copied_at = Some(Instant::now());
-                        self.toasts
-                            .push(Severity::Success, "Lien copié dans le presse-papiers.");
+                        self.toasts.push(
+                            Severity::Success,
+                            tr!(
+                                "Lien copié dans le presse-papiers.",
+                                "Link copied to the clipboard."
+                            ),
+                        );
                     }
                     let mut shown = url.as_str();
                     ui.add(
@@ -1394,7 +1651,7 @@ impl App {
                 ui.vertical(|ui| {
                     ui.add_space(size::S);
                     let headline = if paused {
-                        "En pause"
+                        tr!("En pause", "Paused")
                     } else if running {
                         self.message.lines().next().unwrap_or("")
                     } else {
@@ -1408,11 +1665,18 @@ impl App {
                     if let Some((files, bytes)) = self.indexed {
                         caption(
                             ui,
-                            format!("{files} fichiers recensés · {}", format_size(bytes)),
+                            trf!(
+                                "{files} fichiers recensés · {}",
+                                "{files} files indexed · {}",
+                                format_size(bytes)
+                            ),
                         );
                     }
                     if let Some(bytes) = self.restore_written {
-                        caption(ui, format!("{} logiques écrits", format_size(bytes)));
+                        caption(
+                            ui,
+                            trf!("{} logiques écrits", "{} written", format_size(bytes)),
+                        );
                     }
                     if running {
                         for line in self.message.lines().skip(1) {
@@ -1440,8 +1704,9 @@ impl App {
                     if running && done > start && done < total =>
                 {
                     let per = seconds / (done - start) as f64;
-                    Some(format!(
+                    Some(trf!(
                         "≈ {} restantes",
+                        "≈ {} remaining",
                         format_duration(per * (total - done) as f64)
                     ))
                 }
@@ -1449,18 +1714,21 @@ impl App {
             };
             let mut tiles: Vec<(char, &str, String, String, &str)> = vec![(
                 icon::SPEED,
-                "Débit moyen utile",
-                format!("{:.1} Mo/s", rate(mean.useful)),
-                format!("{} traités", format_size(mean.useful)),
-                "Octets utiles (après décompression) par seconde, hors préparation et pause.",
+                tr!("Débit moyen utile", "Average useful throughput"),
+                trf!("{:.1} Mo/s", "{:.1} MB/s", rate(mean.useful)),
+                trf!("{} traités", "{} processed", format_size(mean.useful)),
+                tr!(
+                    "Octets utiles (après décompression) par seconde, hors préparation et pause.",
+                    "Useful bytes (after decompression) per second, excluding preparation and pauses."
+                ),
             )];
             if self.restore_control.is_none() {
                 tiles.push((
                     icon::UPLOAD,
-                    "Débit réseau (PUT)",
-                    format!("{:.1} Mo/s", rate(mean.wire)),
-                    format!("{} envoyés", format_size(mean.wire)),
-                    "Corps des PUT de blocs confirmés cette session. Les en-têtes et autres requêtes sont exclus.",
+                    tr!("Débit réseau (PUT)", "Network throughput (PUT)"),
+                    trf!("{:.1} Mo/s", "{:.1} MB/s", rate(mean.wire)),
+                    trf!("{} envoyés", "{} sent", format_size(mean.wire)),
+                    tr!("Corps des PUT de blocs confirmés cette session. Les en-têtes et autres requêtes sont exclus.", "Bodies of block PUTs confirmed this session. Headers and other requests are excluded."),
                 ));
                 let savings = if mean.useful != 0 {
                     format!(
@@ -1472,24 +1740,27 @@ impl App {
                 };
                 tiles.push((
                     icon::COMPRESS,
-                    "Économie",
+                    tr!("Économie", "Savings"),
                     savings,
-                    format!("{} d’origine", format_size(mean.useful)),
-                    "Corps des PUT de blocs confirmés cette session et taille originale de ces mêmes blocs. Les blocs déjà présents, les autres requêtes et les en-têtes sont exclus.",
+                    trf!("{} d’origine", "{} original", format_size(mean.useful)),
+                    tr!("Corps des PUT de blocs confirmés cette session et taille originale de ces mêmes blocs. Les blocs déjà présents, les autres requêtes et les en-têtes sont exclus.", "Bodies of block PUTs confirmed this session compared with the original size of the same blocks. Blocks already present, other requests and headers are excluded."),
                 ));
             }
             tiles.push((
                 icon::CLOCK,
-                "Durée de transfert",
+                tr!("Durée de transfert", "Transfer time"),
                 format_duration(seconds),
                 remaining.unwrap_or_else(|| {
                     if running {
-                        "Hors pause".into()
+                        tr!("Hors pause", "Excluding pauses").into()
                     } else {
-                        "Terminé".into()
+                        tr!("Terminé", "Finished").into()
                     }
                 }),
-                "Temps de transfert hors préparation et pause.",
+                tr!(
+                    "Temps de transfert hors préparation et pause.",
+                    "Transfer time excluding preparation and pauses."
+                ),
             ));
             let columns = if ui.available_width() > 680.0 {
                 tiles.len()
@@ -1513,15 +1784,19 @@ impl App {
                     let current = self.samples.back().copied().unwrap_or(0.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            egui::RichText::new("Débit utile instantané")
-                                .font(semibold(14.5))
-                                .color(p.text),
+                            egui::RichText::new(tr!(
+                                "Débit utile instantané",
+                                "Current useful throughput"
+                            ))
+                            .font(semibold(14.5))
+                            .color(p.text),
                         );
                     });
                     caption(
                         ui,
-                        format!(
-                            "60 dernières secondes, lissé · actuel {current:.1} Mo/s · pic {peak:.1} Mo/s"
+                        trf!(
+                            "60 dernières secondes, lissé · actuel {current:.1} Mo/s · pic {peak:.1} Mo/s",
+                            "Last 60 seconds, smoothed · current {current:.1} MB/s · peak {peak:.1} MB/s"
                         ),
                     );
                     ui.add_space(size::S);
@@ -1549,10 +1824,17 @@ impl App {
                 }
                 RestoreState::Pausing => {
                     ui.add(egui::Spinner::new().size(16.0));
-                    caption(ui, "Mise en pause…");
+                    caption(ui, tr!("Mise en pause…", "Pausing…"));
                 }
                 RestoreState::Paused => {
-                    if button(ui, Kind::Accent, Some(icon::PLAY), "Reprendre").clicked() {
+                    if button(
+                        ui,
+                        Kind::Accent,
+                        Some(icon::PLAY),
+                        tr!("Reprendre", "Resume"),
+                    )
+                    .clicked()
+                    {
                         control.resume();
                         if let Some(mean) = &mut self.mean {
                             mean.set_paused(false, Instant::now());
@@ -1561,11 +1843,11 @@ impl App {
                 }
                 RestoreState::Cancelling => {
                     ui.add(egui::Spinner::new().size(16.0));
-                    caption(ui, "Annulation en cours…");
+                    caption(ui, tr!("Annulation en cours…", "Cancelling…"));
                 }
                 RestoreState::Publishing => {
                     ui.add(egui::Spinner::new().size(16.0));
-                    caption(ui, "Publication locale…");
+                    caption(ui, tr!("Publication locale…", "Publishing locally…"));
                 }
             }
             if matches!(
@@ -1575,7 +1857,7 @@ impl App {
                 ui,
                 Kind::Subtle,
                 Some(icon::CANCEL),
-                "Annuler et supprimer…",
+                tr!("Annuler et supprimer…", "Cancel and delete…"),
             )
             .clicked()
             {
@@ -1589,21 +1871,34 @@ impl App {
             let mut close = false;
             let modal = dialog(ui.ctx(), "cancel-restore", |ui| {
                 ui.label(
-                    egui::RichText::new("Annuler la restauration ?")
+                    egui::RichText::new(tr!("Annuler la restauration ?", "Cancel the restore?"))
                         .font(semibold(20.0))
                         .color(p.text),
                 );
                 ui.add_space(size::S);
-                ui.label(
+                ui.label(tr!(
                     "Les données partielles et le journal de cette restauration seront supprimés.",
-                );
+                    "The partial data and journal of this restore will be deleted."
+                ));
                 ui.add_space(size::L);
                 dialog_buttons(ui, |ui| {
-                    if button(ui, Kind::Standard, None, "Conserver la restauration").clicked() {
+                    if button(
+                        ui,
+                        Kind::Standard,
+                        None,
+                        tr!("Conserver la restauration", "Keep the restore"),
+                    )
+                    .clicked()
+                    {
                         close = true;
                     }
-                    if button(ui, Kind::Danger, Some(icon::DELETE), "Annuler et supprimer")
-                        .clicked()
+                    if button(
+                        ui,
+                        Kind::Danger,
+                        Some(icon::DELETE),
+                        tr!("Annuler et supprimer", "Cancel and delete"),
+                    )
+                    .clicked()
                     {
                         control.cancel();
                         close = true;
@@ -1653,8 +1948,8 @@ impl eframe::App for App {
                                 info_bar(
                                     ui,
                                     Severity::Info,
-                                    "Transfert en cours",
-                                    "Les réglages sont verrouillés jusqu’à la fin du transfert.",
+                                    tr!("Transfert en cours", "Transfer in progress"),
+                                    tr!("Les réglages sont verrouillés jusqu’à la fin du transfert.", "Settings are locked until the transfer finishes."),
                                 );
                             }
                         });
@@ -1716,14 +2011,17 @@ fn connection_summary(connection: &S3Connection) -> String {
 }
 
 fn format_size(bytes: u64) -> String {
+    let [tera, giga, mega, kilo, byte] =
+        tr!(["To", "Go", "Mo", "ko", "o"], ["TB", "GB", "MB", "kB", "B"]);
     let (divisor, unit) = match bytes {
-        b if b >= 1_000_000_000_000 => (1e12, "To"),
-        b if b >= 1_000_000_000 => (1e9, "Go"),
-        b if b >= 1_000_000 => (1e6, "Mo"),
-        b if b >= 1_000 => (1e3, "ko"),
-        _ => return format!("{bytes} o"),
+        b if b >= 1_000_000_000_000 => (1e12, tera),
+        b if b >= 1_000_000_000 => (1e9, giga),
+        b if b >= 1_000_000 => (1e6, mega),
+        b if b >= 1_000 => (1e3, kilo),
+        _ => return format!("{bytes} {byte}"),
     };
-    format!("{:.2} {unit}", bytes as f64 / divisor).replace('.', ",")
+    let value = format!("{:.2} {unit}", bytes as f64 / divisor);
+    tr!(value.replace('.', ","), value)
 }
 
 fn format_duration(seconds: f64) -> String {
@@ -1753,15 +2051,22 @@ fn export_folder(
     let prefix = s.prefix.trim();
     let region = target.region.trim();
     if source.is_empty() {
-        return Err(io::Error::other("Renseignez le dossier source."));
+        return Err(io::Error::other(tr!(
+            "Renseignez le dossier source.",
+            "Enter the source folder."
+        )));
     }
     let public = if target.public_base.trim().is_empty() {
         format!("{}/{bucket}", endpoint.trim_end_matches('/'))
     } else {
         target.public_base.trim().trim_end_matches('/').to_owned()
     };
-    let resolved = reqwest::Url::parse(&public)
-        .map_err(|_| io::Error::other("URL publique de base invalide"))?;
+    let resolved = reqwest::Url::parse(&public).map_err(|_| {
+        io::Error::other(tr!(
+            "URL publique de base invalide",
+            "Invalid public base URL"
+        ))
+    })?;
     if resolved.scheme() != "https"
         || !resolved.has_host()
         || !resolved.username().is_empty()
@@ -1769,9 +2074,10 @@ fn export_folder(
         || resolved.query().is_some()
         || resolved.fragment().is_some()
     {
-        return Err(io::Error::other(
+        return Err(io::Error::other(tr!(
             "Saisissez une URL de base HTTPS sans identifiants, paramètres ni fragment.",
-        ));
+            "Enter an HTTPS base URL without credentials, query or fragment."
+        )));
     }
     let credentials = Credentials::new(
         keys.id.trim().to_owned(),
@@ -1785,8 +2091,9 @@ fn export_folder(
         let _ = sender.send(Event::Status(message));
         ctx.request_repaint();
     };
-    status(format!(
+    status(trf!(
         "Indexation avant l’envoi…\nÉtat de reprise : {}",
+        "Indexing before upload…\nResume state: {}",
         Path::new(source).join(EXPORT_STATE_DIRECTORY).display()
     ));
     let mut last_update = Instant::now();
@@ -1805,7 +2112,7 @@ fn export_folder(
                 || at.duration_since(last_update) >= Duration::from_millis(250)
             {
                 let _ = sender.send(Event::Progress {
-                    message: "Envoi vers S3",
+                    message: tr!("Envoi vers S3", "Uploading to S3"),
                     done,
                     total,
                     written: None,
@@ -1820,7 +2127,7 @@ fn export_folder(
     )?;
     let _ = sender.send(Event::TransferFinished(Instant::now()));
     let url = format!("{public}/{key}");
-    status("Vérification du lien public…".into());
+    status(tr!("Vérification du lien public…", "Checking the public link…").into());
     let access_error = verify_public_access(&url)
         .err()
         .map(|error| error.to_string());
@@ -1844,6 +2151,7 @@ fn main() -> eframe::Result {
         },
         Box::new(|cc| {
             let app = App::new(s3_config::beside_executable());
+            app.settings.language.apply();
             theme::install(&cc.egui_ctx, app.settings.theme);
             Ok(Box::new(app))
         }),
@@ -1861,9 +2169,10 @@ fn validate_connection(connection: &S3Connection) -> io::Result<()> {
     .iter()
     .any(|value| value.trim().is_empty())
     {
-        return Err(io::Error::other(
+        return Err(io::Error::other(tr!(
             "Renseignez les clés S3, l’endpoint, le bucket et la région.",
-        ));
+            "Enter the S3 keys, endpoint, bucket and region."
+        )));
     }
     check_https_url(&connection.target.endpoint)?;
     check_https_url(&connection.target.public_base)
@@ -1871,8 +2180,12 @@ fn validate_connection(connection: &S3Connection) -> io::Result<()> {
 
 fn check_https_url(value: &str) -> io::Result<()> {
     if !value.trim().is_empty() {
-        let url = reqwest::Url::parse(value.trim())
-            .map_err(|_| io::Error::other("Une URL saisie est invalide."))?;
+        let url = reqwest::Url::parse(value.trim()).map_err(|_| {
+            io::Error::other(tr!(
+                "Une URL saisie est invalide.",
+                "An entered URL is invalid."
+            ))
+        })?;
         if url.scheme() != "https"
             || !url.has_host()
             || !url.username().is_empty()
@@ -1880,9 +2193,10 @@ fn check_https_url(value: &str) -> io::Result<()> {
             || url.query().is_some()
             || url.fragment().is_some()
         {
-            return Err(io::Error::other(
+            return Err(io::Error::other(tr!(
                 "Utilisez des URL HTTPS sans identifiants, paramètres ni fragment.",
-            ));
+                "Use HTTPS URLs without credentials, query or fragment."
+            )));
         }
     }
     Ok(())
@@ -1901,10 +2215,7 @@ mod smoke {
             thread::sleep(Duration::from_millis(20));
             app.poll();
         }
-        if app.receiver.is_some()
-            || app.message.starts_with("Erreur")
-            || app.message == "Le transfert s’est arrêté."
-        {
+        if app.receiver.is_some() || matches!(app.outcome, Some((Severity::Error, _))) {
             return Err(io::Error::other(app.message.clone()));
         }
         Ok(())

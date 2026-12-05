@@ -265,9 +265,14 @@ pub fn folder_field(
     let title = ui.label(RichText::new(label).size(13.0).color(p.text));
     ui.add_space(-size::XS);
     right_row(ui, size::CONTROL_HEIGHT, |ui| {
-        if button(ui, Kind::Standard, Some(icon::FOLDER_OPEN), "Parcourir")
-            .on_hover_text("Choisir un dossier")
-            .clicked()
+        if button(
+            ui,
+            Kind::Standard,
+            Some(icon::FOLDER_OPEN),
+            tr!("Parcourir", "Browse"),
+        )
+        .on_hover_text(tr!("Choisir un dossier", "Choose a folder"))
+        .clicked()
             && let Some(path) = pick()
         {
             *value = path;
