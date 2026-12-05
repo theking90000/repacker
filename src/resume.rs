@@ -155,6 +155,7 @@ pub(crate) fn restore_with_progress(
         },
         |done, _| report(done),
         |_| {},
+        |_| {},
     )
     .map(|_| ())
 }
@@ -165,6 +166,23 @@ pub(crate) enum RestoreStep {
     Cancel,
 }
 
+#[derive(Clone, Copy)]
+pub enum RestorePreparation {
+    Create {
+        done: usize,
+        total: usize,
+    },
+    CheckTree {
+        done: usize,
+        finished: bool,
+    },
+    CheckResume {
+        done: usize,
+        total: usize,
+        finished: bool,
+    },
+}
+
 pub(crate) fn restore_streaming(
     destination_path: &Path,
     manifest: &Manifest,
@@ -172,8 +190,14 @@ pub(crate) fn restore_streaming(
     mut step: impl FnMut(Option<usize>) -> io::Result<RestoreStep>,
     mut report: impl FnMut(usize, usize),
     mut written: impl FnMut(u64),
+    mut prepare: impl FnMut(RestorePreparation),
 ) -> io::Result<bool> {
     manifest.validate()?;
+    let entries = manifest.directories.len() + manifest.files.len();
+    prepare(RestorePreparation::Create {
+        done: 0,
+        total: entries,
+    });
     let destination = Destination::resolve(destination_path)?;
     let parent = destination.parent.path().canonicalize()?;
     let final_path = parent.join(&destination.name);
@@ -250,19 +274,56 @@ pub(crate) fn restore_streaming(
         _ => {}
     }
 
-    prepare_tree(work.path(), manifest)?;
-    check_tree(work.path(), manifest)?;
+    prepare_tree(work.path(), manifest, |done| {
+        prepare(RestorePreparation::Create {
+            done,
+            total: entries,
+        });
+    })?;
+    prepare(RestorePreparation::CheckTree {
+        done: 0,
+        finished: false,
+    });
+    check_tree_with_progress(work.path(), manifest, |done| {
+        prepare(RestorePreparation::CheckTree {
+            done,
+            finished: false,
+        });
+    })?;
+    prepare(RestorePreparation::CheckTree {
+        done: entries,
+        finished: true,
+    });
     let recorded = (progress.metadata()?.len() / JOURNAL_RECORD as u64)
         .min(manifest.blocks.len() as u64) as usize;
     let mut first_bad = recorded;
     let mut cursor = 0;
     let mut expected = [0u8; JOURNAL_RECORD];
+    if recorded != 0 {
+        prepare(RestorePreparation::CheckResume {
+            done: 0,
+            total: recorded,
+            finished: false,
+        });
+    }
     for (id, block) in manifest.blocks.iter().take(recorded).enumerate() {
         progress.read_exact(&mut expected)?;
         if read_back(work.path(), &manifest.files, block, &mut cursor)? != expected {
             first_bad = id;
             break;
         }
+        prepare(RestorePreparation::CheckResume {
+            done: id + 1,
+            total: recorded,
+            finished: false,
+        });
+    }
+    if recorded != 0 {
+        prepare(RestorePreparation::CheckResume {
+            done: first_bad,
+            total: recorded,
+            finished: true,
+        });
     }
     written(manifest.blocks.get(first_bad).map_or_else(
         || {
@@ -398,7 +459,12 @@ fn remove_restore_data(journal: &Path, payload: &Path, manifest: &Manifest) -> i
     Ok(())
 }
 
-fn prepare_tree(root: &Path, manifest: &Manifest) -> io::Result<()> {
+fn prepare_tree(
+    root: &Path,
+    manifest: &Manifest,
+    mut progress: impl FnMut(usize),
+) -> io::Result<()> {
+    let mut done = 0;
     let mut directories = manifest.directories.iter().collect::<Vec<_>>();
     directories.sort_unstable();
     for name in directories {
@@ -407,6 +473,8 @@ fn prepare_tree(root: &Path, manifest: &Manifest) -> io::Result<()> {
             DirectoryChain::open(path.parent().ok_or_else(|| invalid("Parent absent"))?)?;
         ensure_dir(&path)?;
         Directory::open(path)?;
+        done += 1;
+        progress(done);
     }
     for entry in &manifest.files {
         let path = root.join(&entry.path);
@@ -419,6 +487,8 @@ fn prepare_tree(root: &Path, manifest: &Manifest) -> io::Result<()> {
         } else if entry.length == 0 {
             output.sync_all()?;
         }
+        done += 1;
+        progress(done);
     }
     Ok(())
 }
@@ -480,7 +550,18 @@ fn visit_ranges(
 }
 
 fn check_tree(root: &Path, manifest: &Manifest) -> io::Result<()> {
-    let inventory = crate::Inventory::scan(root)?;
+    check_tree_with_progress(root, manifest, |_| {})
+}
+
+fn check_tree_with_progress(
+    root: &Path,
+    manifest: &Manifest,
+    mut progress: impl FnMut(usize),
+) -> io::Result<()> {
+    let inventory = crate::Inventory::scan_with_entries(root, |entries, _, _| {
+        progress(entries);
+        Ok(())
+    })?;
     let mut directories = manifest
         .directories
         .iter()

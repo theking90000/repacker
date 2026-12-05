@@ -3,6 +3,8 @@
 mod folder_picker;
 
 use std::{
+    cell::Cell,
+    collections::VecDeque,
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
@@ -11,6 +13,7 @@ use std::{
         mpsc::{self, Receiver, Sender},
     },
     thread,
+    time::{Duration, Instant},
 };
 
 use aws_config::profile::ProfileFileCredentialsProvider;
@@ -19,7 +22,8 @@ use eframe::egui;
 use network_repacker::{
     DEFAULT_BLOCK_SIZE,
     transport::{
-        RestoreControl, RestoreState, S3Upload, restore_https_controlled, verify_public_access,
+        RestoreControl, RestorePreparation, RestoreState, S3Upload, restore_https_with_phases,
+        verify_public_access,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -68,8 +72,16 @@ impl Default for Settings {
 enum Event {
     Status(String),
     Indexing(usize, u64),
-    RestoreWritten(u64),
-    Progress(String, usize, usize),
+    Preparation(String, Option<(usize, usize, &'static str)>),
+    Progress {
+        message: &'static str,
+        done: usize,
+        total: usize,
+        written: Option<u64>,
+        useful: u64,
+        wire: u64,
+        at: Instant,
+    },
     Exported {
         key: String,
         url: String,
@@ -86,9 +98,10 @@ struct App {
     settings: Settings,
     receiver: Option<Receiver<Event>>,
     message: String,
-    progress: Option<(usize, usize)>,
+    progress: Option<(usize, usize, &'static str)>,
     indexed: Option<(usize, u64)>,
     restore_written: Option<u64>,
+    rates: VecDeque<(Instant, u64, u64)>,
     restore_control: Option<Arc<RestoreControl>>,
     confirm_restore_cancel: bool,
     link: Option<(String, bool)>,
@@ -109,6 +122,7 @@ impl App {
             progress: None,
             indexed: None,
             restore_written: None,
+            rates: VecDeque::new(),
             restore_control: None,
             confirm_restore_cancel: false,
             link: None,
@@ -125,6 +139,7 @@ impl App {
         self.progress = None;
         self.indexed = None;
         self.restore_written = None;
+        self.rates.clear();
         let restore_control = (!export).then(|| Arc::new(RestoreControl::default()));
         self.restore_control = restore_control.clone();
         self.confirm_restore_cancel = false;
@@ -145,24 +160,84 @@ impl App {
                 if export {
                     export_folder(&root, &settings, &sender, &ctx)
                 } else {
-                    let written = std::cell::Cell::new(0);
-                    let mut last_update = std::time::Instant::now();
-                    let published = restore_https_controlled(
+                    let written = Cell::new(0_u64);
+                    let baseline = Cell::new(None);
+                    let confirmed = Cell::new((0, 0));
+                    let last_update = Cell::new(Instant::now());
+                    let send_progress = |force| {
+                        if let Some(start) = baseline.get() {
+                            let at = Instant::now();
+                            if force
+                                || at.duration_since(last_update.get())
+                                    >= Duration::from_millis(250)
+                            {
+                                let (done, total) = confirmed.get();
+                                report(Event::Progress {
+                                    message: "Restauration",
+                                    done,
+                                    total,
+                                    written: Some(written.get()),
+                                    useful: written.get().saturating_sub(start),
+                                    wire: 0,
+                                    at,
+                                });
+                                last_update.set(at);
+                            }
+                        }
+                    };
+                    let published = restore_https_with_phases(
                         settings.manifest_url.trim(),
                         Path::new(settings.destination.trim()),
                         restore_control.as_deref().expect("restore control"),
                         |done, total| {
-                            report(Event::RestoreWritten(written.get()));
-                            report(Event::Progress("Restauration".into(), done, total));
+                            let first = baseline.get().is_none();
+                            if first {
+                                baseline.set(Some(written.get()));
+                            }
+                            confirmed.set((done, total));
+                            send_progress(first || done == total);
                         },
                         |bytes| {
                             written.set(bytes);
-                            if last_update.elapsed() >= std::time::Duration::from_millis(250) {
-                                report(Event::RestoreWritten(bytes));
-                                last_update = std::time::Instant::now();
+                            send_progress(false);
+                        },
+                        |phase| {
+                            let (message, progress, force) = match phase {
+                                RestorePreparation::Create { done, total } => (
+                                    "Préparation des fichiers · création".into(),
+                                    Some((done, total, "entrées")),
+                                    done == 0 || done == total,
+                                ),
+                                RestorePreparation::CheckTree { done, finished } => (
+                                    format!(
+                                        "Préparation des fichiers · vérification de l’arborescence · {done} entrées recensées"
+                                    ),
+                                    None,
+                                    done == 0 || finished,
+                                ),
+                                RestorePreparation::CheckResume {
+                                    done,
+                                    total,
+                                    finished,
+                                } => (
+                                    "Vérification de la reprise".into(),
+                                    Some((done, total, "blocs vérifiés")),
+                                    done == 0 || finished,
+                                ),
+                            };
+                            let at = Instant::now();
+                            if force
+                                || at.duration_since(last_update.get())
+                                    >= Duration::from_millis(250)
+                            {
+                                report(Event::Preparation(message, progress));
+                                last_update.set(at);
                             }
                         },
                     )?;
+                    if !published {
+                        send_progress(true);
+                    }
                     Ok(if published {
                         Event::Restored
                     } else {
@@ -180,12 +255,33 @@ impl App {
         };
         loop {
             match receiver.try_recv() {
-                Ok(Event::Status(message)) => self.message = message,
-                Ok(Event::Indexing(files, bytes)) => self.indexed = Some((files, bytes)),
-                Ok(Event::RestoreWritten(bytes)) => self.restore_written = Some(bytes),
-                Ok(Event::Progress(message, done, total)) => {
+                Ok(Event::Status(message)) => {
                     self.message = message;
-                    self.progress = Some((done, total));
+                    self.rates.clear();
+                }
+                Ok(Event::Indexing(files, bytes)) => self.indexed = Some((files, bytes)),
+                Ok(Event::Preparation(message, progress)) => {
+                    self.message = message;
+                    self.progress = progress;
+                }
+                Ok(Event::Progress {
+                    message,
+                    done,
+                    total,
+                    written,
+                    useful,
+                    wire,
+                    at,
+                }) => {
+                    self.message = message.into();
+                    self.progress = Some((done, total, "blocs"));
+                    self.restore_written = written;
+                    self.rates.push_back((at, useful, wire));
+                    while self.rates.len() > 2
+                        && at.saturating_duration_since(self.rates[1].0) >= Duration::from_secs(3)
+                    {
+                        self.rates.pop_front();
+                    }
                 }
                 Ok(Event::Exported {
                     key,
@@ -301,7 +397,7 @@ impl eframe::App for App {
                 }
                 if self.receiver.is_some() {
                     if let Some(control) = &self.restore_control {
-                        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                        ctx.request_repaint_after(Duration::from_millis(250));
                         let state = control.state();
                         ui.horizontal(|ui| {
                             match state {
@@ -352,7 +448,21 @@ impl eframe::App for App {
                     if let Some(bytes) = self.restore_written {
                         ui.label(format!("{:.2} MB logiques écrits", bytes as f64 / 1e6));
                     }
-                    if let Some((done, total)) = self.progress {
+                    if let Some((start, useful_start, wire_start)) = self.rates.front().copied() {
+                        let (last, useful, wire) = self.rates.back().copied().unwrap();
+                        let now = Instant::now();
+                        let seconds = now.saturating_duration_since(start).as_secs_f64().max(0.25);
+                        let stale = now.saturating_duration_since(last) >= Duration::from_secs(3);
+                        let rate = |bytes: u64| if stale { 0.0 } else { bytes as f64 / seconds / 1e6 };
+                        ui.label(format!("Débit utile · {:.1} Mo/s", rate(useful - useful_start)));
+                        if self.restore_control.is_none() {
+                            ui.label(format!("Débit réseau (données PUT) · {:.1} Mo/s", rate(wire - wire_start)));
+                        }
+                        if !stale {
+                            ctx.request_repaint_after(Duration::from_millis(250));
+                        }
+                    }
+                    if let Some((done, total, unit)) = self.progress {
                         let fraction = if total == 0 {
                             1.0
                         } else {
@@ -360,7 +470,7 @@ impl eframe::App for App {
                         };
                         ui.add(
                             egui::ProgressBar::new(fraction)
-                                .text(format!("{done}/{total} blocs · {:.1} %", fraction * 100.0)),
+                                .text(format!("{done}/{total} {unit} · {:.1} %", fraction * 100.0)),
                         );
                     }
                 }
@@ -481,8 +591,8 @@ fn export_folder(
         ctx.request_repaint();
     };
     status("Indexation du dossier avant l’envoi…".into());
-    let mut started = None;
-    let key = upload.upload_resumable_with_transfer_progress(
+    let mut last_update = Instant::now();
+    let key = upload.upload_resumable_with_byte_progress(
         Path::new(source),
         prefix,
         DEFAULT_BLOCK_SIZE,
@@ -491,29 +601,28 @@ fn export_folder(
             let _ = sender.send(Event::Indexing(files, bytes));
             ctx.request_repaint();
         },
-        |done, total, bytes| {
-            if done == 0 {
-                let _ = sender.send(Event::Progress(
-                    "Préparation des blocs…".into(),
+        |done, total, wire, useful| {
+            let at = Instant::now();
+            if done == 0
+                || done == total
+                || at.duration_since(last_update) >= Duration::from_millis(250)
+            {
+                let _ = sender.send(Event::Progress {
+                    message: if done == 0 {
+                        "Préparation des blocs…"
+                    } else {
+                        "Envoi vers S3"
+                    },
                     done,
                     total,
-                ));
+                    written: None,
+                    useful,
+                    wire,
+                    at,
+                });
+                last_update = at;
                 ctx.request_repaint();
-                return;
             }
-            let (start, baseline) =
-                started.get_or_insert_with(|| (std::time::Instant::now(), bytes));
-            let seconds = start.elapsed().as_secs_f64();
-            let rate = if seconds >= 1.0 && bytes > *baseline {
-                format!(
-                    " · {:.1} Mo/s en moyenne",
-                    (bytes - *baseline) as f64 / seconds / 1e6
-                )
-            } else {
-                String::new()
-            };
-            let _ = sender.send(Event::Progress(format!("Envoi vers S3{rate}"), done, total));
-            ctx.request_repaint();
         },
     )?;
     let url = format!("{public}/{key}");

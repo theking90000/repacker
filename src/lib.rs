@@ -53,10 +53,10 @@ impl Inventory {
     }
 
     fn scan_with_progress(root: &Path, mut report: impl FnMut(usize, u64)) -> io::Result<Self> {
-        let mut inventory = Self::default();
         let mut bytes = 0_u64;
         let mut last = std::time::Instant::now();
-        inventory.visit(root, "", &mut |files, length| {
+        let inventory = Self::scan_with_entries(root, |_, files, length| {
+            let Some(length) = length else { return Ok(()) };
             bytes = bytes
                 .checked_add(length)
                 .ok_or_else(|| invalid("Flux trop long"))?;
@@ -66,9 +66,18 @@ impl Inventory {
             }
             Ok(())
         })?;
+        report(inventory.files.len(), bytes);
+        Ok(inventory)
+    }
+
+    fn scan_with_entries(
+        root: &Path,
+        mut found: impl FnMut(usize, usize, Option<u64>) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        let mut inventory = Self::default();
+        inventory.visit(root, "", &mut found)?;
         inventory.directories.sort_unstable();
         inventory.files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-        report(inventory.files.len(), bytes);
         Ok(inventory)
     }
 
@@ -76,7 +85,7 @@ impl Inventory {
         &mut self,
         root: &Path,
         relative: &str,
-        found: &mut impl FnMut(usize, u64) -> io::Result<()>,
+        found: &mut impl FnMut(usize, usize, Option<u64>) -> io::Result<()>,
     ) -> io::Result<()> {
         for entry in fs::read_dir(root)? {
             let entry = entry?;
@@ -101,6 +110,11 @@ impl Inventory {
                 let dir = Directory::open(entry.path())?;
                 self.visit(dir.path(), &path, found)?;
                 self.directories.push(path);
+                found(
+                    self.files.len() + self.directories.len(),
+                    self.files.len(),
+                    None,
+                )?;
             } else {
                 let file = open_existing(&entry.path(), false)?;
                 let metadata = file.metadata()?;
@@ -109,7 +123,11 @@ impl Inventory {
                     length: metadata.len(),
                     modified: metadata.modified()?,
                 });
-                found(self.files.len(), metadata.len())?;
+                found(
+                    self.files.len() + self.directories.len(),
+                    self.files.len(),
+                    Some(metadata.len()),
+                )?;
             }
         }
         Ok(())

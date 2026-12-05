@@ -8,6 +8,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+pub use crate::resume::RestorePreparation;
 pub use aws_credential_types::Credentials;
 use aws_sigv4::{
     http_request::{
@@ -106,7 +107,7 @@ impl S3Upload {
             prefix,
             &id,
             false,
-            |_, _, _| {},
+            |_, _, _, _| {},
         )?;
         manifest.export_id = Some(id);
         let mut encoded = Vec::new();
@@ -159,7 +160,27 @@ impl S3Upload {
         block_size: u64,
         session: &Path,
         indexing: impl FnMut(usize, u64),
-        report: impl FnMut(usize, usize, u64),
+        mut report: impl FnMut(usize, usize, u64),
+    ) -> io::Result<String> {
+        self.upload_resumable_with_byte_progress(
+            source,
+            prefix,
+            block_size,
+            session,
+            indexing,
+            |done, total, stored, _| report(done, total, stored),
+        )
+    }
+
+    /// Reports confirmed blocks, total blocks, bytes PUT, and their original size.
+    pub fn upload_resumable_with_byte_progress(
+        &self,
+        source: &Path,
+        prefix: &str,
+        block_size: u64,
+        session: &Path,
+        indexing: impl FnMut(usize, u64),
+        report: impl FnMut(usize, usize, u64, u64),
     ) -> io::Result<String> {
         check_prefix(prefix)?;
         format::block_size(block_size)?;
@@ -368,19 +389,22 @@ impl S3Upload {
         folder: &str,
         owner: &str,
         check_remote: bool,
-        report: impl FnMut(usize, usize, u64),
+        report: impl FnMut(usize, usize, u64, u64),
     ) -> io::Result<format::Manifest> {
         thread::scope(|scope| {
             let (send, receive) = mpsc::channel();
             let mut active = 0;
             let mut confirmed = 0;
             let mut uploaded = 0;
+            let mut original = 0;
             let total = Cell::new(0);
             let report = RefCell::new(report);
-            let mut confirm = |result: io::Result<u64>| {
-                uploaded += result?;
+            let mut confirm = |result: io::Result<(u64, u64)>| {
+                let (stored, logical) = result?;
+                uploaded += stored;
+                original += logical;
                 confirmed += 1;
-                report.borrow_mut()(confirmed, total.get(), uploaded);
+                report.borrow_mut()(confirmed, total.get(), uploaded, original);
                 Ok::<_, io::Error>(())
             };
             let wait = || {
@@ -394,7 +418,7 @@ impl S3Upload {
                 block_size,
                 |count| {
                     total.set(count);
-                    report.borrow_mut()(0, count, 0);
+                    report.borrow_mut()(0, count, 0, 0);
                 },
                 |index, block, bytes| {
                     while let Ok(result) = receive.try_recv() {
@@ -433,12 +457,12 @@ impl S3Upload {
         bytes: Vec<u8>,
         owner: &str,
         check_remote: bool,
-    ) -> io::Result<u64> {
+    ) -> io::Result<(u64, u64)> {
         let key = export_key(folder, &format::object_name(index));
-        (|| -> io::Result<u64> {
+        (|| -> io::Result<(u64, u64)> {
             if check_remote {
                 if self.confirm_export_block(folder, index, &block, owner)? {
-                    return Ok(0);
+                    return Ok((0, 0));
                 }
             } else {
                 self.require_absent(&key)?;
@@ -454,7 +478,7 @@ impl S3Upload {
                     &block.stored_length.to_string(),
                 ),
             )?;
-            Ok(block.stored_length)
+            Ok((block.stored_length, block.length))
         })()
         .map_err(|error| io::Error::new(error.kind(), format!("Bloc {index} : {error}")))
     }
@@ -630,6 +654,7 @@ fn restore_url(manifest_url: &str, destination: &Path, loopback_http: bool) -> i
         &RestoreControl::default(),
         |_, _| {},
         |_| {},
+        |_| {},
     )
     .map(|_| ())
 }
@@ -770,6 +795,24 @@ pub fn restore_https_controlled(
     confirmed: impl FnMut(usize, usize),
     written: impl FnMut(u64),
 ) -> io::Result<bool> {
+    restore_https_with_phases(
+        manifest_url,
+        destination,
+        control,
+        confirmed,
+        written,
+        |_| {},
+    )
+}
+
+pub fn restore_https_with_phases(
+    manifest_url: &str,
+    destination: &Path,
+    control: &RestoreControl,
+    confirmed: impl FnMut(usize, usize),
+    written: impl FnMut(u64),
+    preparation: impl FnMut(RestorePreparation),
+) -> io::Result<bool> {
     restore_http(
         client(false)?,
         secure_url(manifest_url, false)?,
@@ -777,6 +820,7 @@ pub fn restore_https_controlled(
         control,
         confirmed,
         written,
+        preparation,
     )
 }
 
@@ -787,6 +831,7 @@ fn restore_http(
     control: &RestoreControl,
     report: impl FnMut(usize, usize),
     written: impl FnMut(u64),
+    preparation: impl FnMut(RestorePreparation),
 ) -> io::Result<bool> {
     use crate::resume::RestoreStep;
     let bytes = read_index_bytes(get(&client, url.clone())?)?;
@@ -848,6 +893,7 @@ fn restore_http(
             },
             report,
             written,
+            preparation,
         )
     })
 }
