@@ -934,7 +934,7 @@ impl App {
                 ))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    widgets::right_row(ui, 40.0, |ui| {
                         if widgets::icon_button(ui, icon::DELETE, "Supprimer…").clicked() {
                             action = Some((index, 2));
                         }
@@ -1308,7 +1308,7 @@ impl App {
                         "Accès public non vérifié : contrôlez les droits du bucket avant de partager."
                     },
                 );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                widgets::right_row(ui, size::CONTROL_HEIGHT, |ui| {
                     let copied = self
                         .copied_at
                         .is_some_and(|at| at.elapsed() < Duration::from_secs(2));
@@ -1632,7 +1632,8 @@ impl eframe::App for App {
                         egui::Frame::new()
                         .inner_margin(egui::Margin { left: 36, right: 36, top: 28, bottom: 28 })
                         .show(ui, |ui| {
-                            ui.set_max_width(920.0);
+                            let width = ui.available_width().min(920.0);
+                            ui.set_max_width(width);
                             widgets::entrance(ui, self.page_since);
                             let locked = self.running();
                             match self.page {
@@ -1693,7 +1694,7 @@ fn dialog<R>(
 }
 
 fn dialog_buttons(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    widgets::right_row(ui, size::CONTROL_HEIGHT, |ui| {
         ui.horizontal(add);
     });
 }

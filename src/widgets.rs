@@ -241,7 +241,7 @@ fn edit(ui: &mut Ui, value: &mut String, hint: &str, password: bool, width: f32)
     let rect = response.rect;
     let bottom = rect.bottom() - 1.0;
     let thickness = 1.0 + focus;
-    let half = rect.width() / 2.0 * (0.4 + 0.6 * ease_out(focus));
+    let half = rect.width() / 2.0 - size::RADIUS_CONTROL as f32;
     let color = mix(p.stroke_strong, p.accent, focus);
     ui.painter().line_segment(
         [
@@ -264,7 +264,7 @@ pub fn folder_field(
     let p = palette(ui.ctx());
     let title = ui.label(RichText::new(label).size(13.0).color(p.text));
     ui.add_space(-size::XS);
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    right_row(ui, size::CONTROL_HEIGHT, |ui| {
         if button(ui, Kind::Standard, Some(icon::FOLDER_OPEN), "Parcourir")
             .on_hover_text("Choisir un dossier")
             .clicked()
@@ -276,6 +276,17 @@ pub fn folder_field(
         edit(ui, value, hint, false, width).labelled_by(title.id);
     });
     ui.add_space(size::XS);
+}
+
+/// Row laid out from the right edge, limited to `height` so it does not
+/// stretch over the remaining vertical space.
+pub fn right_row<R>(ui: &mut Ui, height: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), height),
+        egui::Layout::right_to_left(egui::Align::Center),
+        add,
+    )
+    .inner
 }
 
 #[derive(Clone, Copy, PartialEq)]
