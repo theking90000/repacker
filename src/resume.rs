@@ -64,7 +64,11 @@ pub(crate) fn open_writable(path: &Path, create: bool) -> io::Result<File> {
 }
 
 pub(crate) fn lock_session(root: &Path) -> io::Result<File> {
-    let lock = open_writable(&root.join("lock"), true)?;
+    lock_file(&root.join("lock"))
+}
+
+fn lock_file(path: &Path) -> io::Result<File> {
+    let lock = open_writable(path, true)?;
     lock.try_lock()
         .map_err(|_| io::Error::other("Session locale déjà ouverte ou verrou indisponible"))?;
     Ok(lock)
@@ -166,6 +170,11 @@ pub(crate) enum RestoreStep {
     Cancel,
 }
 
+pub struct RestoreOutcome {
+    pub published: bool,
+    pub cleanup_warning: Option<String>,
+}
+
 #[derive(Clone, Copy)]
 pub enum RestorePreparation {
     Create {
@@ -191,7 +200,7 @@ pub(crate) fn restore_streaming(
     mut report: impl FnMut(usize, usize),
     mut written: impl FnMut(u64),
     mut prepare: impl FnMut(RestorePreparation),
-) -> io::Result<bool> {
+) -> io::Result<RestoreOutcome> {
     manifest.validate()?;
     let entries = manifest.directories.len() + manifest.files.len();
     prepare(RestorePreparation::Create {
@@ -211,15 +220,23 @@ pub(crate) fn restore_streaming(
         .encode_wide()
         .flat_map(u16::to_le_bytes)
         .collect();
-    let journal_path = destination.parent.path().join(format!(
-        ".networkrepacker-restore-{}",
-        crate::digest(&path_bytes)
-    ));
+    let session_key = crate::digest(&path_bytes);
+    // Keep this stable lock outside the journal until its directory is gone.
+    let _destination_lock = lock_file(
+        &destination
+            .parent
+            .path()
+            .join(format!(".networkrepacker-lock-{session_key}")),
+    )?;
+    let journal_path = destination
+        .parent
+        .path()
+        .join(format!(".networkrepacker-restore-{session_key}"));
     if !journal_path.try_exists()? {
         windows::absent(&final_path)?;
     }
     let journal_dir = session_dir(&journal_path)?;
-    let _lock = lock_session(journal_dir.path())?;
+    let lock = lock_session(journal_dir.path())?;
     let header = journal_dir.path().join("restore.json");
     match read_state::<JournalHeader>(&header)? {
         Some(saved) if saved != identity => {
@@ -242,7 +259,10 @@ pub(crate) fn restore_streaming(
     let mut progress = open_writable(&journal_dir.path().join("blocks"), true)?;
     match windows::absent(&final_path) {
         Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists && !payload.try_exists()? => {
+        Err(error)
+            if error.kind() == io::ErrorKind::AlreadyExists
+                && windows::absent(&payload).is_ok() =>
+        {
             if saved_id.is_some_and(|id| directory_id(&final_path).is_ok_and(|found| found == id))
                 && progress.metadata()?.len()
                     == manifest.blocks.len() as u64 * JOURNAL_RECORD as u64
@@ -254,7 +274,14 @@ pub(crate) fn restore_streaming(
                         .map_or(0, |block| block.offset + block.length),
                 );
                 report(manifest.blocks.len(), manifest.blocks.len());
-                return Ok(true);
+                drop(progress);
+                return Ok(published_outcome(clean_published_journal(
+                    journal_dir,
+                    lock,
+                    &identity,
+                    &final_path,
+                    saved_id.expect("matched payload identity"),
+                )));
             }
             return Err(error);
         }
@@ -396,10 +423,17 @@ pub(crate) fn restore_streaming(
         }
     };
     drop(work);
+    drop(progress);
     if publish {
         windows::publish(&payload, &parent, &destination.name)?;
+        Ok(published_outcome(clean_published_journal(
+            journal_dir,
+            lock,
+            &identity,
+            &final_path,
+            id,
+        )))
     } else {
-        drop(progress);
         windows::absent(&final_path)?;
         if read_state::<JournalHeader>(&header)?.as_ref() != Some(&identity)
             || read_state::<[u32; 3]>(&payload_identity)? != Some(id)
@@ -410,27 +444,68 @@ pub(crate) fn restore_streaming(
             ));
         }
         remove_restore_data(journal_dir.path(), &payload, manifest)?;
+        remove_restore_journal(journal_dir, lock)?;
+        Ok(RestoreOutcome {
+            published: false,
+            cleanup_warning: None,
+        })
     }
-    Ok(publish)
 }
 
-fn remove_restore_data(journal: &Path, payload: &Path, manifest: &Manifest) -> io::Result<()> {
-    check_tree(payload, manifest)?;
+fn published_outcome(cleanup: io::Result<()>) -> RestoreOutcome {
+    RestoreOutcome {
+        published: true,
+        cleanup_warning: cleanup.err().map(|error| error.to_string()),
+    }
+}
+
+fn clean_published_journal(
+    journal: DirectoryChain,
+    lock: File,
+    identity: &JournalHeader,
+    final_path: &Path,
+    id: [u32; 3],
+) -> io::Result<()> {
+    let final_dir = Directory::open(final_path.to_owned())?;
+    windows::absent(&journal.path().join("payload"))?;
+    if directory_id(final_dir.path())? != id
+        || read_state::<[u32; 3]>(&journal.path().join("payload-id.json"))? != Some(id)
+        || read_state::<JournalHeader>(&journal.path().join("restore.json"))?.as_ref()
+            != Some(identity)
+    {
+        return Err(invalid(
+            "Propriété du journal non confirmée. Aucune suppression.",
+        ));
+    }
+    validate_journal_files(journal.path(), false)?;
+    remove_restore_journal(journal, lock)
+}
+
+const RESTORE_STATE_FILES: [&str; 3] = ["blocks", "restore.json", "payload-id.json"];
+
+fn validate_journal_files(journal: &Path, has_payload: bool) -> io::Result<()> {
     for entry in fs::read_dir(journal)? {
         let entry = entry?;
-        if !matches!(
-            entry.file_name().to_str(),
-            Some("payload" | "payload-id.json" | "restore.json" | "blocks" | "lock")
-        ) {
+        let name = entry.file_name();
+        if !name.to_str().is_some_and(|name| {
+            RESTORE_STATE_FILES.contains(&name)
+                || name == "lock"
+                || (has_payload && name == "payload")
+        }) {
             return Err(invalid(
                 "Fichier inconnu dans le journal. Aucune suppression.",
             ));
         }
     }
-    let state_files = ["blocks", "payload-id.json", "restore.json"];
-    for name in state_files {
+    for name in RESTORE_STATE_FILES {
         open_writable(&journal.join(name), false)?;
     }
+    Ok(())
+}
+
+fn remove_restore_data(journal: &Path, payload: &Path, manifest: &Manifest) -> io::Result<()> {
+    check_tree(payload, manifest)?;
+    validate_journal_files(journal, true)?;
     for file in &manifest.files {
         let path = payload.join(&file.path);
         let _parents =
@@ -451,12 +526,21 @@ fn remove_restore_data(journal: &Path, payload: &Path, manifest: &Manifest) -> i
             DirectoryChain::open(path.parent().ok_or_else(|| invalid("Parent absent"))?)?;
         fs::remove_dir(path)?;
     }
-    fs::remove_dir(payload)?;
-    for name in state_files {
-        fs::remove_file(journal.join(name))?;
+    fs::remove_dir(payload)
+}
+
+fn remove_restore_journal(journal: DirectoryChain, lock: File) -> io::Result<()> {
+    for name in RESTORE_STATE_FILES {
+        fs::remove_file(journal.path().join(name))?;
     }
-    // Keep the lock pathname stable while this session is locked.
-    Ok(())
+    let path = journal.path().to_owned();
+    drop(lock);
+    // An older binary can still use the inner lock. If it opens it before
+    // deletion, Windows denies the delete. A nonrecursive rmdir also fails
+    // if anything was added after the lock file was removed.
+    fs::remove_file(path.join("lock"))?;
+    drop(journal);
+    fs::remove_dir(path)
 }
 
 fn prepare_tree(

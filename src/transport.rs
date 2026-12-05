@@ -8,7 +8,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-pub use crate::resume::RestorePreparation;
+pub use crate::resume::{RestoreOutcome, RestorePreparation};
 pub use aws_credential_types::Credentials;
 use aws_sigv4::{
     http_request::{
@@ -803,6 +803,7 @@ pub fn restore_https_controlled(
         written,
         |_| {},
     )
+    .map(|outcome| outcome.published)
 }
 
 pub fn restore_https_with_phases(
@@ -812,7 +813,7 @@ pub fn restore_https_with_phases(
     confirmed: impl FnMut(usize, usize),
     written: impl FnMut(u64),
     preparation: impl FnMut(RestorePreparation),
-) -> io::Result<bool> {
+) -> io::Result<RestoreOutcome> {
     restore_http(
         client(false)?,
         secure_url(manifest_url, false)?,
@@ -832,7 +833,7 @@ fn restore_http(
     report: impl FnMut(usize, usize),
     written: impl FnMut(u64),
     preparation: impl FnMut(RestorePreparation),
-) -> io::Result<bool> {
+) -> io::Result<RestoreOutcome> {
     use crate::resume::RestoreStep;
     let bytes = read_index_bytes(get(&client, url.clone())?)?;
     let manifest = parse_index(bytes.as_slice())?;

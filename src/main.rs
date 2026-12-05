@@ -87,7 +87,7 @@ enum Event {
         url: String,
         access_error: Option<String>,
     },
-    Restored,
+    Restored(Option<String>),
     RestoreCancelled,
     Error(String),
 }
@@ -185,7 +185,7 @@ impl App {
                             }
                         }
                     };
-                    let published = restore_https_with_phases(
+                    let outcome = restore_https_with_phases(
                         settings.manifest_url.trim(),
                         Path::new(settings.destination.trim()),
                         restore_control.as_deref().expect("restore control"),
@@ -235,11 +235,11 @@ impl App {
                             }
                         },
                     )?;
-                    if !published {
+                    if !outcome.published {
                         send_progress(true);
                     }
-                    Ok(if published {
-                        Event::Restored
+                    Ok(if outcome.published {
+                        Event::Restored(outcome.cleanup_warning)
                     } else {
                         Event::RestoreCancelled
                     })
@@ -298,8 +298,14 @@ impl App {
                     self.receiver = None;
                     break;
                 }
-                Ok(Event::Restored) => {
-                    self.message = "Restauration terminée.".into();
+                Ok(Event::Restored(cleanup_warning)) => {
+                    self.message = if let Some(error) = cleanup_warning {
+                        format!(
+                            "Restauration terminée. Les fichiers sont prêts, mais il reste un résidu du journal : {error}"
+                        )
+                    } else {
+                        "Restauration terminée.".into()
+                    };
                     self.receiver = None;
                     break;
                 }
