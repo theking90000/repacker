@@ -1,0 +1,39 @@
+# NetworkRepacker — reprise dans Claude Code
+
+## Démarrage
+
+Dépôt : `E:\Code\NetworkRepacker` sur Windows (ROBLOX). Application **GUI uniquement**, Rust (édition 2024) + egui, look simple Windows 10. Commence par `git status --short` et `git log -5 --oneline`, puis lis uniquement les fonctions utiles au prochain lot. Ce document est un point de reprise, pas une autorisation à traiter tous les chantiers. **README.md et SPECIFICATION.md sont partiellement périmés** : leurs mentions du profil AWS, d’AppData, du sous-préfixe UUID et des lots fixes ne décrivent pas la GUI actuelle.
+
+## Produit et contraintes
+
+- Exporter un dossier vers un stockage S3-compatible, puis restaurer ce dossier depuis une seule URL HTTPS publique, sans clés côté destinataire. Viser des archives de l’ordre de 200 Go, mélange de milliers de très petits fichiers et de fichiers de dizaines de Go. Pas d’archive intermédiaire complète, cloud tiers, daemon ni installateur nécessaire.
+- La source est un flux logique stable de fichiers ordonnés. Blocs indépendants de 64 Mio par défaut, éventuellement à cheval sur des fichiers ; zstd niveau 3 ou brut si la compression ne réduit pas la taille. Un objet S3 par bloc, GET/PUT complets, pas besoin de Range/206. Manifeste JSON public v1 : chemins relatifs, offsets/longueurs 64 bits, codec et SHA-256 des octets stockés.
+- Publier à **`<préfixe>/manifest.json`**, sans sous-dossier UUID. L’ID de session interne peut rester. Publier le manifeste après les blocs ; ne pas écraser un export existant ou une session incohérente. Le serveur de test avait refusé le PUT conditionnel (501) : ne pas promettre l’exclusion entre plusieurs machines sur le même préfixe. Ne pas modifier ACL/politiques S3 pour rendre un lien public.
+- Préférer un pipeline type pipes Unix : concurrence bornée, backpressure, fenêtre glissante sans attente d’un lot entier. Distinguer unité de reprise et unité de traitement. Repère utilisateur : ~300 Mbit/s soutenus en UL sur son essai, jugés satisfaisants ; 1 Gbit/s n’est plus un seuil de livraison. Les ~200 Mo/s observés en DL sont des octets utiles après décompression, pas un débit réseau.
+- Pas de chantier de compatibilité des anciens formats d’archive avant la première vraie version : une seule v1 actuelle. Éviter les effets locaux invisibles. Ne pas migrer/effacer l’ancien état par surprise. Ne pas recopier propriétaires/groupes/ACL ; garder les métadonnées source légères nécessaires à la reprise.
+
+## État vérifié au 5 décembre 2026
+
+- `5e2bfbd` : gestionnaire de connexions S3 **dans une fenêtre dédiée**, connexions nommées (endpoint, bucket, région, URL publique facultative, clés et jeton facultatif), liste de sélection sur l’écran UL. Ancien JSON mono-connexion lu comme « Par défaut ». Code commité ; **pas encore compilé au dernier contrôle**, car l’EXE était ouvert.
+- `8650ddf` : dernier EXE compilé connu, avec saisie S3 directe. Le JSON `NetworkRepacker.s3.json` est enregistré explicitement **à côté de l’EXE** (pas le CWD), secret/jeton protégés par DPAPI utilisateur Windows. GUI indépendante de `.aws` et sans repli AppData. La saisie sans sauvegarde est possible. Le chemin de la config est protégé contre l’export accidentel. Ne jamais lire ou journaliser de vrais secrets ni commiter le JSON.
+- `2dac86a` : état UL visible à `<source>\NetworkRepacker-resume` (plan `export.json`, marqueur, verrou). Vérifier que le dossier appartient à l’appli avant l’exclusion, sans exclure les homonymes imbriqués ; même exclusion lors du scan final. Pas de repli AppData. Après publication, le plan est supprimé, le marqueur/verrou restent. **Ne fait pas encore une reprise rapide par bloc.**
+- DL : SHA-256 pendant le GET, décodage et écriture par tranches dans le staging, jusque quatre GET en vol. Écritures durables avant journalisation ; ne pas écraser le dossier de destination. Pause coopérative conserve la reprise. Annulation destructive confirmée et nettoyage après succès ne touchent qu’à la session identifiée ; un petit verrou externe reste. Le DL conserve sa vérification locale de reprise.
+- `bfd425a` : suppression du sync initial redondant des fichiers non vides sur DL neuf, sans enlever la synchronisation avant confirmation du bloc. Mesure locale (blocs en mémoire, 2 500 fichiers × 4 Kio, 3 passages/version) : médiane 8,85 → 1,85 s avant le premier bloc ; total 16,86 → 9,87 s. Contenu, entrées vides et reprise partielle contrôlés. Pas une mesure réseau.
+- Interface : phases manifeste/préparation/vérification de reprise/transfert ; débit moyen utile en Mo/s hors préparation et pause, attentes normales incluses. Cumul UL et ratio comparent les corps des PUT de nouveaux blocs confirmés avec leur taille originale ; pas de compteur TCP et pas de double comptage après reprise.
+
+## Prochain chantier proposé : reprise UL sans retraiter les blocs confirmés
+
+**Attendu :** si 199 Go sur 200 Go sont confirmés et que la source n’a pas changé de façon détectable, reprendre le reste sans relire/recompresser ces 199 Go et sans GET de vérification des objets confirmés. Le code actuel peut encore parcourir la source entière deux fois, en retéléchargeant des blocs existants pour recalculer leur hash.
+
+1. Garder dans le dossier d’état visible un petit journal de descripteurs de blocs (index, offset, taille originale/stockée, codec, SHA-256), avec état durable après confirmation du PUT. Réutiliser les descripteurs dans le manifeste final. Sauter les plages confirmées par offset, y compris si un bloc traverse plusieurs fichiers.
+2. Comparer les chemins, tailles et dates de la source avec le plan. Si un changement est détectable, arrêter clairement. Si une modification a gardé la taille et la date, on accepte de ne pas la détecter : pas de hash complet de la source pour pallier cette limite.
+3. Ne vérifier à distance que les PUT ambigus après interruption. Un HEAD peut réconcilier un descripteur déjà connu avec l’identité de session et les métadonnées ; un hash de métadonnée n’est pas une preuve du contenu. Si manque de preuve, erreur claire plutôt qu’écrasement. Garder le SHA-256 normal au DL et les protections du préfixe. Les anciennes reprises sans journal ne sont pas magiquement rapides.
+4. Si un test ciblé est utile : fixture synthétique locale, simuler une coupure entre PUT et son inscription, et vérifier que les plages confirmées ne sont pas relues ni téléchargées. Ne pas lancer de transfert sur un vrai bucket sans accord.
+
+## Carte du code et méthode de travail
+
+- `src/main.rs` : GUI et événements ; `src/s3_config.rs` : connexions, JSON, DPAPI.
+- `src/transport.rs` : S3 SigV4, collision/préfixe, export et DL HTTPS ; `src/lib.rs` : inventaire, encodage, noyau ; `src/format.rs` : manifeste et validation ; `src/resume.rs` : reprise/staging/verrous ; `src/windows.rs` : garde-fous du système de fichiers.
+- Lots petits et commits locaux ciblés, **pas de push** sans demande. Vérifier `git diff --check` et le statut ; ne pas embarquer les changements de l’utilisateur. Garder le code publiable sur GitHub ; mise à jour README à prévoir, pas de CI imposée maintenant.
+- Budget de quota et de disque serré. Pas de réaudit au début de chaque lot, pas de grand benchmark ni de suite autonome par défaut. Regrouper les commandes et utiliser **le même dossier Cargo**. PowerShell, depuis le dépôt : `cargo build --release --target-dir target/restore-stream`. Binaire : `target\restore-stream\release\NetworkRepacker.exe`. S’il est ouvert, ne pas tuer le processus ni lancer un second arbre de build ; demander de le fermer. Le propriétaire fait les essais manuels.
+- Premier lot raisonnable : compiler `5e2bfbd` si l’EXE est fermé et confirmer le gestionnaire dans la GUI. Pour le prochain lot fonctionnel, ne reprendre que l’UL rapide, sans refonte de l’UI/DL ni réglages de concurrence non demandés.
