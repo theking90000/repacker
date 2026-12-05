@@ -164,3 +164,81 @@ fn publication_preserves_a_destination_created_after_preflight() -> io::Result<(
     assert!(!path.join("new").exists());
     Ok(())
 }
+
+#[test]
+fn durable_restore_rechecks_partial_data_and_recognizes_publication() -> io::Result<()> {
+    use std::io::{Seek, SeekFrom};
+    let root = fixture()?;
+    let source = root.path().join("source");
+    let store = root.path().join("store");
+    let destination = root.path().join("destination");
+    fs::create_dir_all(source.join("nested/empty"))?;
+    fs::write(source.join("head"), b"abc")?;
+    fs::write(source.join("nested/data"), vec![8; 200])?;
+    fs::write(source.join("zero"), [])?;
+    pack_local(&source, &store, 64)?;
+    let raw = fs::read(store.join(MANIFEST))?;
+    let manifest = parse_index(raw.as_slice())?;
+    let hash = digest(&raw);
+    let read = |id| fs::read(store.join(format::object_name(id)));
+
+    let mut requested = Vec::new();
+    let failed = resume::restore(&destination, &manifest, hash.clone(), |id, _| {
+        requested.push(id);
+        if id == 2 {
+            return Err(io::Error::other("Interruption de test"));
+        }
+        read(id)
+    });
+    assert!(failed.is_err());
+    assert_eq!(requested, [0, 1, 2]);
+    assert!(!destination.exists());
+
+    let journal = fs::read_dir(root.path())?
+        .filter_map(Result::ok)
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".networkrepacker-restore-")
+        })
+        .expect("journal")
+        .path();
+    assert_eq!(fs::metadata(journal.join("blocks"))?.len(), 64);
+    // Simulate a torn append and a same-size modification in the second block.
+    fs::OpenOptions::new()
+        .append(true)
+        .open(journal.join("blocks"))?
+        .write_all(&[13, 14])?;
+    let mut altered = fs::OpenOptions::new()
+        .write(true)
+        .open(journal.join("payload/nested/data"))?;
+    altered.seek(SeekFrom::Start(80))?;
+    altered.write_all(&[11])?;
+    drop(altered);
+
+    assert!(
+        resume::restore(
+            &destination,
+            &manifest,
+            digest(b"another manifest"),
+            |_, _| { panic!("A different manifest must not use the journal") }
+        )
+        .is_err()
+    );
+
+    requested.clear();
+    resume::restore(&destination, &manifest, hash.clone(), |id, _| {
+        requested.push(id);
+        read(id)
+    })?;
+    assert_eq!(requested, [1, 2, 3]);
+    assert_eq!(fs::read(destination.join("head"))?, b"abc");
+    assert_eq!(fs::read(destination.join("nested/data"))?, vec![8; 200]);
+    assert_eq!(fs::metadata(destination.join("zero"))?.len(), 0);
+    assert!(destination.join("nested/empty").is_dir());
+    resume::restore(&destination, &manifest, hash, |_, _| {
+        panic!("Déjà finalisé")
+    })?;
+    Ok(())
+}

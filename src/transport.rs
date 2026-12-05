@@ -19,11 +19,11 @@ use reqwest::{
     blocking::{Client, Response},
     header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_RANGE},
 };
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
-    Destination, LimitedWriter, MANIFEST, MAX_INDEX_SIZE, encode_source, format, parse_index,
-    restore_checked, windows::invalid,
+    LimitedWriter, MANIFEST, MAX_INDEX_SIZE, encode_source, format, parse_index, windows::invalid,
 };
 
 const CONCURRENCY: usize = 4;
@@ -90,20 +90,14 @@ impl S3Upload {
 
     /// Uploads a new export and returns its manifest object key.
     pub fn upload(&self, source: &Path, prefix: &str, block_size: u64) -> io::Result<String> {
-        if prefix.len() > 900 || (!prefix.is_empty() && !prefix.split('/').all(component)) {
-            return Err(invalid("Préfixe S3 invalide"));
-        }
+        check_prefix(prefix)?;
         let id = Uuid::new_v4();
-        let folder = if prefix.is_empty() {
-            id.to_string()
-        } else {
-            format!("{prefix}/{id}")
-        };
+        let folder = export_folder(prefix, &id.to_string());
         let mut batch = Vec::new();
         let mut manifest = encode_source(source, block_size, |index, block, bytes, last| {
             batch.push((index, block.clone(), bytes.to_vec()));
             if batch.len() == CONCURRENCY || last {
-                self.upload_batch(&folder, std::mem::take(&mut batch))?;
+                self.upload_batch(&folder, std::mem::take(&mut batch), false, false)?;
             }
             Ok(())
         })?;
@@ -115,10 +109,152 @@ impl S3Upload {
         Ok(key)
     }
 
+    /// Starts or resumes one export from a dedicated private local session directory.
+    /// A single writer owns this export. Reopening needs the same source and S3 destination.
+    pub fn upload_resumable(
+        &self,
+        source: &Path,
+        prefix: &str,
+        block_size: u64,
+        session: &Path,
+    ) -> io::Result<String> {
+        check_prefix(prefix)?;
+        format::block_size(block_size)?;
+        let source = crate::DirectoryChain::open(source)?;
+        let session = crate::resume::session_dir_outside(session, source.path())?;
+        let _lock = crate::resume::lock_session(session.path())?;
+        let inventory = crate::Inventory::scan(source.path())?;
+        let path = session.path().join("export.json");
+        let saved = crate::resume::read_state::<ExportPlan>(&path)?;
+        let continuing = saved.is_some();
+        let plan = if let Some(plan) = saved {
+            if plan.version != 1
+                || plan.source != source.path().canonicalize()?
+                || plan.bucket != self.bucket_url.as_str()
+                || plan.region != self.region
+                || plan.prefix != prefix
+                || plan.block_size != block_size
+                || !Uuid::parse_str(&plan.id).is_ok_and(|id| id.to_string() == plan.id)
+            {
+                return Err(invalid(
+                    "La configuration ne correspond pas au plan d’export",
+                ));
+            }
+            plan.inventory.matches(&inventory)?;
+            plan
+        } else {
+            let plan = ExportPlan {
+                version: 1,
+                id: Uuid::new_v4().to_string(),
+                source: source.path().canonicalize()?,
+                bucket: self.bucket_url.as_str().to_owned(),
+                region: self.region.clone(),
+                prefix: prefix.to_owned(),
+                block_size,
+                inventory: inventory.clone(),
+            };
+            crate::resume::write_state(&path, &plan)?;
+            plan
+        };
+        let folder = export_folder(prefix, &plan.id);
+        let key = format!("{folder}/{MANIFEST}");
+        let existing = if continuing {
+            self.get_signed(&key)?.map(read_index_bytes).transpose()?
+        } else {
+            None
+        };
+        let mut batch = Vec::new();
+        let mut manifest = crate::encode_inventory(
+            &source,
+            inventory,
+            block_size,
+            |index, block, bytes, last| {
+                batch.push((index, block.clone(), bytes.to_vec()));
+                if batch.len() == CONCURRENCY || last {
+                    self.upload_batch(
+                        &folder,
+                        std::mem::take(&mut batch),
+                        continuing,
+                        existing.is_some(),
+                    )?;
+                }
+                Ok(())
+            },
+        )?;
+        manifest.export_id = Some(plan.id);
+        let mut encoded = Vec::new();
+        serde_json::to_writer(LimitedWriter(&mut encoded, MAX_INDEX_SIZE), &manifest)?;
+        if let Some(existing) = existing {
+            if encoded != existing {
+                return Err(invalid(
+                    "Un manifeste différent est déjà publié pour cet export",
+                ));
+            }
+        } else {
+            self.put(&key, encoded, "application/json", &[])?;
+        }
+        Ok(key)
+    }
+
+    fn remote_block_matches(
+        &self,
+        key: &str,
+        block: &format::Block,
+        metadata: &[(&str, &str)],
+    ) -> io::Result<bool> {
+        let Some(mut response) = self.get_signed(key)? else {
+            return Ok(false);
+        };
+        if response
+            .content_length()
+            .is_some_and(|len| len != block.stored_length)
+            || metadata.iter().any(|(name, value)| {
+                response.headers().get(*name).and_then(|h| h.to_str().ok()) != Some(*value)
+            })
+        {
+            return Ok(false);
+        }
+        let mut hash = Sha256::new();
+        let mut bytes = [0_u8; 64 * 1024];
+        let mut remaining = block.stored_length;
+        while remaining > 0 {
+            let length = (remaining as usize).min(bytes.len());
+            let read = response.read(&mut bytes[..length])?;
+            if read == 0 {
+                return Ok(false);
+            }
+            hash.update(&bytes[..read]);
+            remaining -= read as u64;
+        }
+        Ok(
+            response.read(&mut bytes[..1])? == 0
+                && format!("{:x}", hash.finalize()) == block.sha256,
+        )
+    }
+
+    fn get_signed(&self, key: &str) -> io::Result<Option<Response>> {
+        let response = self.send_signed(
+            reqwest::Method::GET,
+            key,
+            None,
+            &[("accept-encoding", "identity")],
+        )?;
+        match response.status() {
+            StatusCode::NOT_FOUND => Ok(None),
+            StatusCode::OK => {
+                check_full_response(&response)?;
+                Ok(Some(response))
+            }
+            status => Err(status_error("GET S3", status)),
+        }
+    }
+
     fn upload_batch(
         &self,
         folder: &str,
         batch: Vec<(usize, format::Block, Vec<u8>)>,
+        check_remote: bool,
+        published: bool,
     ) -> io::Result<()> {
         let group = thread::scope(|scope| {
             batch
@@ -132,17 +268,23 @@ impl S3Upload {
                             format::Codec::Raw => "raw",
                             format::Codec::Zstd => "zstd",
                         };
-                        self.put(
-                            &key,
-                            bytes,
-                            "application/octet-stream",
-                            &[
-                                ("x-amz-meta-sha256", &block.sha256),
-                                ("x-amz-meta-codec", codec),
-                                ("x-amz-meta-decoded-length", &length),
-                                ("x-amz-meta-stored-length", &stored_length),
-                            ],
-                        )
+                        let metadata = [
+                            ("x-amz-meta-sha256", block.sha256.as_str()),
+                            ("x-amz-meta-codec", codec),
+                            ("x-amz-meta-decoded-length", length.as_str()),
+                            ("x-amz-meta-stored-length", stored_length.as_str()),
+                        ];
+                        (|| {
+                            if check_remote && self.remote_block_matches(&key, &block, &metadata)? {
+                                return Ok(());
+                            }
+                            if published {
+                                return Err(invalid(
+                                    "Bloc incohérent après publication du manifeste",
+                                ));
+                            }
+                            self.put(&key, bytes, "application/octet-stream", &metadata)
+                        })()
                         .map_err(|error| {
                             io::Error::new(error.kind(), format!("Bloc {index} : {error}"))
                         })
@@ -163,13 +305,26 @@ impl S3Upload {
         content_type: &str,
         metadata: &[(&str, &str)],
     ) -> io::Result<()> {
+        let mut headers = vec![("content-type", content_type)];
+        headers.extend_from_slice(metadata);
+        let response = self.send_signed(reqwest::Method::PUT, key, Some(bytes), &headers)?;
+        if response.status() != StatusCode::OK {
+            return Err(status_error("PUT S3", response.status()));
+        }
+        Ok(())
+    }
+
+    fn send_signed(
+        &self,
+        method: reqwest::Method,
+        key: &str,
+        bytes: Option<Vec<u8>>,
+        headers: &[(&str, &str)],
+    ) -> io::Result<Response> {
         let mut url = self.bucket_url.clone();
         url.path_segments_mut()
             .map_err(|_| invalid("Endpoint S3 invalide"))?
             .extend(key.split('/'));
-        let mut headers = vec![("content-type", content_type)];
-        headers.extend_from_slice(metadata);
-
         let identity = self.credentials.clone().into();
         let mut settings = SigningSettings::default();
         settings.percent_encoding_mode = PercentEncodingMode::Single;
@@ -185,32 +340,77 @@ impl S3Upload {
             .map_err(|_| invalid("Paramètres de signature S3 invalides"))?
             .into();
         let signable = SignableRequest::new(
-            "PUT",
+            method.as_str(),
             url.as_str(),
             headers.iter().copied(),
-            SignableBody::Bytes(&bytes),
+            SignableBody::Bytes(bytes.as_deref().unwrap_or_default()),
         )
         .map_err(|_| invalid("Requête S3 invalide"))?;
         let (instructions, _) = sign(signable, &params)
             .map_err(|_| invalid("Échec de la signature S3"))?
             .into_parts();
-        let mut signed = http::Request::put(url.as_str())
+        let mut signed = http::Request::builder()
+            .method(&method)
+            .uri(url.as_str())
             .body(())
             .map_err(|_| invalid("Requête S3 invalide"))?;
         instructions.apply_to_request_http1x(&mut signed);
-        let mut request = self.client.put(url).headers(signed.into_parts().0.headers);
-        for (name, value) in headers {
+        let mut request = self
+            .client
+            .request(method, url)
+            .headers(signed.into_parts().0.headers);
+        for &(name, value) in headers {
             request = request.header(name, value);
         }
-        let response = request
-            .body(bytes)
-            .send()
-            .map_err(|_| io::Error::other("Échec HTTP du PUT S3"))?;
-        if response.status() != StatusCode::OK {
-            return Err(status_error("PUT S3", response.status()));
+        if let Some(bytes) = bytes {
+            request = request.body(bytes);
         }
-        Ok(())
+        request
+            .send()
+            .map_err(|_| io::Error::other("Échec HTTP de la requête signée S3"))
     }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ExportPlan {
+    version: u32,
+    id: String,
+    source: std::path::PathBuf,
+    bucket: String,
+    region: String,
+    prefix: String,
+    block_size: u64,
+    inventory: crate::Inventory,
+}
+
+fn export_folder(prefix: &str, id: &str) -> String {
+    if prefix.is_empty() {
+        id.to_owned()
+    } else {
+        format!("{prefix}/{id}")
+    }
+}
+
+fn check_prefix(prefix: &str) -> io::Result<()> {
+    if prefix.len() > 900 || (!prefix.is_empty() && !prefix.split('/').all(component)) {
+        return Err(invalid("Préfixe S3 invalide"));
+    }
+    Ok(())
+}
+
+fn read_index_bytes(response: Response) -> io::Result<Vec<u8>> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_INDEX_SIZE)
+    {
+        return Err(invalid("Manifeste trop volumineux"));
+    }
+    let mut bytes = Vec::new();
+    response.take(MAX_INDEX_SIZE + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_INDEX_SIZE {
+        return Err(invalid("Manifeste trop volumineux"));
+    }
+    Ok(bytes)
 }
 
 /// Restores a new directory from an unsigned HTTPS manifest URL.
@@ -224,22 +424,21 @@ fn restore_url(manifest_url: &str, destination: &Path, loopback_http: bool) -> i
 }
 
 fn restore_http(client: Client, url: Url, destination: &Path) -> io::Result<()> {
-    let destination = Destination::check(destination)?;
-    let response = get(&client, url.clone())?;
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_INDEX_SIZE)
-    {
-        return Err(invalid("Manifeste trop volumineux"));
-    }
-    let manifest = parse_index(response)?;
-    manifest.validate()?;
+    let bytes = read_index_bytes(get(&client, url.clone())?)?;
+    let manifest = parse_index(bytes.as_slice())?;
+    let hash = crate::digest(&bytes);
+    drop(bytes);
 
     let mut pending = VecDeque::new();
-    let mut next_batch = manifest.blocks.iter().enumerate();
-    restore_checked(&destination, &manifest, |index, _| {
+    crate::resume::restore(destination, &manifest, hash, |index, _| {
         if pending.is_empty() {
-            let batch = next_batch.by_ref().take(CONCURRENCY).collect::<Vec<_>>();
+            let batch = manifest
+                .blocks
+                .iter()
+                .enumerate()
+                .skip(index)
+                .take(CONCURRENCY)
+                .collect::<Vec<_>>();
             pending = thread::scope(|scope| {
                 let workers: Vec<_> = batch
                     .into_iter()
@@ -300,6 +499,11 @@ fn get(client: &Client, url: Url) -> io::Result<Response> {
     if response.status() != StatusCode::OK {
         return Err(status_error("GET anonyme", response.status()));
     }
+    check_full_response(&response)?;
+    Ok(response)
+}
+
+fn check_full_response(response: &Response) -> io::Result<()> {
     let headers = response.headers();
     if headers.contains_key(CONTENT_RANGE)
         || headers
@@ -308,7 +512,7 @@ fn get(client: &Client, url: Url) -> io::Result<Response> {
     {
         return Err(invalid("Réponse HTTP partielle ou encodée"));
     }
-    Ok(response)
+    Ok(())
 }
 
 fn secure_url(value: &str, loopback_http: bool) -> io::Result<Url> {

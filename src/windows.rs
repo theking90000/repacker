@@ -146,7 +146,7 @@ pub(crate) fn open_existing(path: &Path, directory: bool) -> io::Result<File> {
     Ok(file)
 }
 
-fn check_type(file: &File, path: &Path, directory: bool) -> io::Result<()> {
+pub(crate) fn check_type(file: &File, path: &Path, directory: bool) -> io::Result<()> {
     let metadata = file.metadata()?;
     if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
         || (directory && !metadata.is_dir())

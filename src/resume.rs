@@ -1,0 +1,364 @@
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Seek, SeekFrom, Write},
+    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
+    path::{Path, PathBuf},
+};
+
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
+use windows_sys::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, FILE_FLAG_OPEN_REPARSE_POINT, GetFileInformationByHandle,
+};
+
+use crate::{
+    Destination, Directory, DirectoryChain, LimitedWriter, MAX_INDEX_SIZE, MAX_WINDOW_LOG,
+    Manifest, decode_block,
+    format::{Block, FileEntry},
+    open_existing,
+    windows::{self, invalid},
+};
+
+const JOURNAL_RECORD: usize = 32;
+const SESSION_VERSION: u32 = 1;
+
+pub(crate) fn session_dir(path: &Path) -> io::Result<DirectoryChain> {
+    let leaf = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| invalid("Nom de session invalide"))?;
+    windows::validate_name(leaf)?;
+    let parent = DirectoryChain::open(
+        path.parent()
+            .ok_or_else(|| invalid("Parent de session absent"))?,
+    )?;
+    ensure_dir(&parent.path().join(leaf))?;
+    DirectoryChain::open(path)
+}
+
+fn ensure_dir(path: &Path) -> io::Result<()> {
+    match fs::create_dir(path) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        outcome => outcome,
+    }
+}
+
+pub(crate) fn open_writable(path: &Path, create: bool) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(create)
+        .truncate(false)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .share_mode(
+            windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ
+                | windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE,
+        )
+        .open(path)?;
+    windows::check_type(&file, path, false)?;
+    if file_info(&file)?.nNumberOfLinks != 1 {
+        return Err(invalid("Fichier de session avec liens physiques"));
+    }
+    Ok(file)
+}
+
+pub(crate) fn lock_session(root: &Path) -> io::Result<File> {
+    let lock = open_writable(&root.join("lock"), true)?;
+    lock.try_lock()
+        .map_err(|_| io::Error::other("Session locale déjà ouverte ou verrou indisponible"))?;
+    Ok(lock)
+}
+
+pub(crate) fn read_state<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
+    let file = match open_existing(path, false) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_INDEX_SIZE + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_INDEX_SIZE {
+        return Err(invalid("État local trop volumineux"));
+    }
+    Ok(Some(serde_json::from_slice(&bytes)?))
+}
+
+pub(crate) fn write_state(path: &Path, state: &impl Serialize) -> io::Result<()> {
+    let mut tmp =
+        tempfile::NamedTempFile::new_in(path.parent().ok_or_else(|| invalid("Parent absent"))?)?;
+    serde_json::to_writer(LimitedWriter(tmp.as_file_mut(), MAX_INDEX_SIZE), state)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist_noclobber(path)
+        .map_err(|error| error.error)?
+        .sync_all()?;
+    Ok(())
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
+struct JournalHeader {
+    version: u32,
+    manifest_sha256: String,
+    destination: PathBuf,
+}
+
+fn directory_id(path: &Path) -> io::Result<[u32; 3]> {
+    let file = open_existing(path, true)?;
+    let info = file_info(&file)?;
+    Ok([
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    ])
+}
+
+fn file_info(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // The file handle and output structure remain alive for the Win32 call.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info)
+}
+
+pub(crate) fn restore(
+    destination_path: &Path,
+    manifest: &Manifest,
+    manifest_sha256: String,
+    mut load: impl FnMut(usize, &Block) -> io::Result<Vec<u8>>,
+) -> io::Result<()> {
+    manifest.validate()?;
+    let destination = Destination::resolve(destination_path)?;
+    let parent = destination.parent.path().canonicalize()?;
+    let final_path = parent.join(&destination.name);
+    let identity = JournalHeader {
+        version: SESSION_VERSION,
+        manifest_sha256,
+        destination: final_path.clone(),
+    };
+    let path_bytes: Vec<_> = final_path
+        .as_os_str()
+        .encode_wide()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let journal_path = destination.parent.path().join(format!(
+        ".networkrepacker-restore-{}",
+        crate::digest(&path_bytes)
+    ));
+    if !journal_path.try_exists()? {
+        windows::absent(&final_path)?;
+    }
+    let journal_dir = session_dir(&journal_path)?;
+    let _lock = lock_session(journal_dir.path())?;
+    let header = journal_dir.path().join("restore.json");
+    match read_state::<JournalHeader>(&header)? {
+        Some(saved) if saved != identity => {
+            return Err(invalid("Le journal concerne un autre manifeste ou dossier"));
+        }
+        None => {
+            windows::absent(&final_path)?;
+            write_state(&header, &identity)?;
+        }
+        _ => {}
+    }
+    let payload = journal_dir.path().join("payload");
+    let payload_identity = journal_dir.path().join("payload-id.json");
+    let saved_id = read_state::<[u32; 3]>(&payload_identity)?;
+    let mut progress = open_writable(&journal_dir.path().join("blocks"), true)?;
+    match windows::absent(&final_path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists && !payload.try_exists()? => {
+            if saved_id.is_some_and(|id| directory_id(&final_path).is_ok_and(|found| found == id))
+                && progress.metadata()?.len()
+                    == manifest.blocks.len() as u64 * JOURNAL_RECORD as u64
+            {
+                return Ok(());
+            }
+            return Err(error);
+        }
+        Err(error) => return Err(error),
+    }
+    ensure_dir(&payload)?;
+    let work = Directory::open(payload.clone())?;
+    let id = directory_id(work.path())?;
+    match saved_id {
+        Some(saved) if saved != id => return Err(invalid("Le dossier partiel a été remplacé")),
+        None if fs::read_dir(work.path())?.next().is_some() => {
+            return Err(invalid("Dossier partiel déjà occupé"));
+        }
+        None => write_state(&payload_identity, &id)?,
+        _ => {}
+    }
+
+    prepare_tree(work.path(), manifest)?;
+    check_tree(work.path(), manifest)?;
+    let recorded = (progress.metadata()?.len() / JOURNAL_RECORD as u64)
+        .min(manifest.blocks.len() as u64) as usize;
+    let mut first_bad = recorded;
+    let mut cursor = 0;
+    let mut expected = [0u8; JOURNAL_RECORD];
+    for (id, block) in manifest.blocks.iter().take(recorded).enumerate() {
+        progress.read_exact(&mut expected)?;
+        if read_back(work.path(), &manifest.files, block, &mut cursor)? != expected {
+            first_bad = id;
+            break;
+        }
+    }
+    let position = first_bad as u64 * JOURNAL_RECORD as u64;
+    progress.set_len(position)?;
+    progress.seek(SeekFrom::Start(position))?;
+    progress.sync_all()?;
+
+    let mut decoder = zstd::bulk::Decompressor::new()?;
+    decoder.window_log_max(MAX_WINDOW_LOG)?;
+    // The first file intersecting the replay point can be located by its end offset.
+    let mut cursor = manifest.blocks.get(first_bad).map_or(0, |block| {
+        manifest
+            .files
+            .partition_point(|file| file.offset + file.length <= block.offset)
+    });
+    for (id, block) in manifest.blocks.iter().enumerate().skip(first_bad) {
+        let decoded = decode_block(load(id, block)?, id, block, &mut decoder)?;
+        visit_ranges(
+            &manifest.files,
+            block,
+            &mut cursor,
+            |file, file_offset, start, length| {
+                let path = work.path().join(&file.path);
+                let _parents =
+                    DirectoryChain::open(path.parent().ok_or_else(|| invalid("Parent absent"))?)?;
+                let mut output = open_writable(&path, false)?;
+                output.seek(SeekFrom::Start(file_offset))?;
+                output.write_all(&decoded[start..start + length])?;
+                output.sync_all()
+            },
+        )?;
+        progress.write_all(&Sha256::digest(decoded))?;
+        progress.sync_all()?;
+    }
+    drop(work);
+    windows::publish(&payload, &parent, &destination.name)
+}
+
+fn prepare_tree(root: &Path, manifest: &Manifest) -> io::Result<()> {
+    let mut directories = manifest.directories.iter().collect::<Vec<_>>();
+    directories.sort_unstable();
+    for name in directories {
+        let path = root.join(name);
+        let _parents =
+            DirectoryChain::open(path.parent().ok_or_else(|| invalid("Parent absent"))?)?;
+        ensure_dir(&path)?;
+        Directory::open(path)?;
+    }
+    for entry in &manifest.files {
+        let path = root.join(&entry.path);
+        let _parents =
+            DirectoryChain::open(path.parent().ok_or_else(|| invalid("Parent absent"))?)?;
+        let output = open_writable(&path, true)?;
+        if output.metadata()?.len() != entry.length {
+            output.set_len(entry.length)?;
+            output.sync_all()?;
+        } else if entry.length == 0 {
+            output.sync_all()?;
+        }
+    }
+    Ok(())
+}
+
+fn read_back(
+    root: &Path,
+    files: &[FileEntry],
+    block: &Block,
+    cursor: &mut usize,
+) -> io::Result<[u8; 32]> {
+    let mut digest = Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    visit_ranges(files, block, cursor, |file, offset, _, length| {
+        let path = root.join(&file.path);
+        let _parents =
+            DirectoryChain::open(path.parent().ok_or_else(|| invalid("Parent absent"))?)?;
+        let mut input = open_existing(&path, false)?;
+        input.seek(SeekFrom::Start(offset))?;
+        let mut rest = length;
+        while rest != 0 {
+            let length = rest.min(buffer.len());
+            input.read_exact(&mut buffer[..length])?;
+            digest.update(&buffer[..length]);
+            rest -= length;
+        }
+        Ok(())
+    })?;
+    Ok(digest.finalize().into())
+}
+
+fn visit_ranges(
+    files: &[FileEntry],
+    block: &Block,
+    cursor: &mut usize,
+    mut visit: impl FnMut(&FileEntry, u64, usize, usize) -> io::Result<()>,
+) -> io::Result<()> {
+    let block_end = block.offset + block.length;
+    while let Some(file) = files.get(*cursor) {
+        let file_end = file.offset + file.length;
+        if file.offset >= block_end {
+            break;
+        }
+        let start = file.offset.max(block.offset);
+        let end = file_end.min(block_end);
+        if start < end {
+            visit(
+                file,
+                start - file.offset,
+                (start - block.offset) as usize,
+                (end - start) as usize,
+            )?;
+        }
+        if file_end > block_end {
+            break;
+        }
+        *cursor += 1;
+    }
+    Ok(())
+}
+
+fn check_tree(root: &Path, manifest: &Manifest) -> io::Result<()> {
+    let inventory = crate::Inventory::scan(root)?;
+    let mut directories = manifest
+        .directories
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    directories.sort_unstable();
+    let mut files = manifest
+        .files
+        .iter()
+        .map(|f| (f.path.as_str(), f.length))
+        .collect::<Vec<_>>();
+    files.sort_unstable();
+    if inventory
+        .directories
+        .iter()
+        .map(String::as_str)
+        .ne(directories)
+        || inventory
+            .files
+            .iter()
+            .map(|f| (f.path.as_str(), f.length))
+            .ne(files)
+    {
+        return Err(invalid(
+            "Arborescence partielle incompatible avec le manifeste",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn session_dir_outside(path: &Path, source: &Path) -> io::Result<DirectoryChain> {
+    let parent = DirectoryChain::open(
+        path.parent()
+            .ok_or_else(|| invalid("Parent de session absent"))?,
+    )?;
+    crate::reject_inside(source, parent.path())?;
+    let session = session_dir(path)?;
+    crate::reject_inside(source, session.path())?;
+    Ok(session)
+}

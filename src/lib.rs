@@ -1,6 +1,7 @@
 #![cfg(windows)]
 
 mod format;
+mod resume;
 pub mod transport;
 mod windows;
 
@@ -20,7 +21,7 @@ use windows::{Directory, DirectoryChain, invalid, new_file, open_existing};
 const MANIFEST: &str = "manifest.json";
 const ZSTD_LEVEL: i32 = 12;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 struct SourceFile {
     path: String,
     length: u64,
@@ -37,7 +38,7 @@ impl SourceFile {
     }
 }
 
-#[derive(Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Inventory {
     directories: Vec<String>,
     files: Vec<SourceFile>,
@@ -139,13 +140,18 @@ struct Destination {
 
 impl Destination {
     fn check(path: &Path) -> io::Result<Self> {
+        let destination = Self::resolve(path)?;
+        windows::absent(&destination.parent.path().join(&destination.name))?;
+        Ok(destination)
+    }
+
+    fn resolve(path: &Path) -> io::Result<Self> {
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| invalid("Nom de destination absent"))?;
         windows::validate_name(name)?;
         let parent = DirectoryChain::open(path.parent().ok_or_else(|| invalid("Parent absent"))?)?;
-        windows::absent(&parent.path().join(name))?;
         Ok(Self {
             parent,
             name: name.to_owned(),
@@ -199,11 +205,20 @@ pub fn pack_local(source: &Path, store: &Path, block_size: u64) -> io::Result<()
 fn encode_source(
     source: &Path,
     block_size: u64,
+    emit: impl FnMut(usize, &Block, &[u8], bool) -> io::Result<()>,
+) -> io::Result<Manifest> {
+    let source = DirectoryChain::open(source)?;
+    let inventory = Inventory::scan(source.path())?;
+    encode_inventory(&source, inventory, block_size, emit)
+}
+
+fn encode_inventory(
+    source: &DirectoryChain,
+    inventory: Inventory,
+    block_size: u64,
     mut emit: impl FnMut(usize, &Block, &[u8], bool) -> io::Result<()>,
 ) -> io::Result<Manifest> {
     let block_size = format::block_size(block_size)?;
-    let source = DirectoryChain::open(source)?;
-    let inventory = Inventory::scan(source.path())?;
     let mut total = 0_u64;
     let mut files = Vec::with_capacity(inventory.files.len());
     for file in &inventory.files {

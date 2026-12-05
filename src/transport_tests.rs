@@ -30,10 +30,11 @@ fn signed_put_and_anonymous_get_fixture() -> io::Result<()> {
     let endpoint = format!("http://{}", listener.local_addr()?);
     let objects = Arc::new(Mutex::new(BTreeMap::<String, Vec<u8>>::new()));
     let backing = objects.clone();
-    // Six objects plus the manifest, followed by a full restore and three error cases.
+    // Export, successful restore, corruption, then retry of the last block and two HTTP errors.
     let server = thread::spawn(move || -> io::Result<()> {
-        for _ in 0..(7 + 7 + 7 + 1 + 1) {
+        for _ in 0..(7 + 7 + 7 + 1 + 1 + 2) {
             let (mut stream, _) = listener.accept()?;
+            stream.set_nonblocking(false)?;
             stream.set_read_timeout(Some(Duration::from_secs(5)))?;
             let mut reader = BufReader::new(&mut stream);
             let mut first = String::new();
@@ -140,6 +141,9 @@ fn signed_put_and_anonymous_get_fixture() -> io::Result<()> {
         assert!(err.to_string().contains(code), "{err}");
     }
     assert!(!rejected.exists());
+    objects.lock().unwrap().get_mut(&last).unwrap()[0] ^= 1;
+    restore_url(&url, &rejected, true)?;
+    assert_eq!(fs::read(rejected.join("nested/data"))?, bytes);
     join_worker_result(server.join())?;
     Ok(())
 }
@@ -250,4 +254,154 @@ fn configured_s3_synthetic_round_trip() -> io::Result<()> {
 fn test_setting(setting: &str) -> io::Result<String> {
     let key = format!("NETWORKREPACKER_TEST_S3_{setting}");
     std::env::var(&key).map_err(|_| invalid(format!("Paramètre de test absent : {key}")))
+}
+
+#[test]
+fn durable_upload_reuses_a_put_after_lost_confirmation() -> io::Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let root = workspace()?;
+    let (source, _) = source(root.path())?;
+    let session = root.path().join("private-session");
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let stop = Arc::new(AtomicBool::new(false));
+    let shutdown = stop.clone();
+    let server = thread::spawn(move || -> io::Result<(Vec<String>, Vec<String>)> {
+        let mut objects = BTreeMap::new();
+        let mut puts = Vec::new();
+        let mut gets = Vec::new();
+        while !shutdown.load(Ordering::Acquire) {
+            let (mut stream, _) = match listener.accept() {
+                Ok(connection) => connection,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            stream.set_nonblocking(false)?;
+            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+            let mut reader = BufReader::new(&mut stream);
+            let mut first = String::new();
+            reader.read_line(&mut first)?;
+            let mut request_line = first.split_whitespace();
+            let method = request_line.next().unwrap();
+            let path = request_line.next().unwrap().to_owned();
+            let leaf = path.rsplit('/').next().unwrap().to_owned();
+            let mut headers = BTreeMap::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line)?;
+                if line.trim().is_empty() {
+                    break;
+                }
+                let (name, value) = line.split_once(':').unwrap();
+                headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
+            }
+            assert!(headers["authorization"].starts_with("AWS4-HMAC-SHA256 "));
+            assert!(!headers.contains_key("x-amz-acl"));
+            let mut metadata = BTreeMap::new();
+            let (status, bytes) = match method {
+                "PUT" => {
+                    let mut body = vec![0; headers["content-length"].parse().unwrap()];
+                    reader.read_exact(&mut body)?;
+                    assert_eq!(headers["x-amz-content-sha256"], crate::digest(&body));
+                    let initial = !puts.contains(&leaf);
+                    puts.push(leaf.clone());
+                    for (name, value) in headers {
+                        if name.starts_with("x-amz-meta-") {
+                            metadata.insert(name, value);
+                        }
+                    }
+                    if leaf == "block-000002.bin" && initial {
+                        body[0] ^= 1;
+                    }
+                    if leaf == MANIFEST {
+                        let parsed = parse_index(body.as_slice())?;
+                        assert_eq!(objects.len(), parsed.blocks.len());
+                        assert!(!String::from_utf8_lossy(&body).contains("private-session"));
+                    }
+                    objects.insert(path, (body, metadata.clone()));
+                    // The object exists on S3, but the caller gets no success response.
+                    if leaf == "block-000001.bin" && initial {
+                        ("500 Internal Server Error", Vec::new())
+                    } else {
+                        ("200 OK", Vec::new())
+                    }
+                }
+                "GET" => {
+                    gets.push(leaf);
+                    assert!(!headers.contains_key("range"));
+                    match objects.get(&path) {
+                        Some((bytes, stored)) => {
+                            metadata.clone_from(stored);
+                            ("200 OK", bytes.clone())
+                        }
+                        None => ("404 Not Found", Vec::new()),
+                    }
+                }
+                _ => panic!("Méthode inattendue"),
+            };
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                bytes.len()
+            )?;
+            for (name, value) in metadata {
+                write!(stream, "{name}: {value}\r\n")?;
+            }
+            write!(stream, "\r\n")?;
+            stream.write_all(&bytes)?;
+        }
+        Ok((puts, gets))
+    });
+
+    let outcome = (|| -> io::Result<()> {
+        let make = || {
+            S3Upload::connect(
+                &endpoint,
+                "fixture-bucket",
+                "us-east-1",
+                Credentials::new("fixture-access", "fixture-secret", None, None, "fixture"),
+                true,
+            )
+        };
+        let first = make()?.upload_resumable(&source, "test", 64, &session);
+        let first_error = first.unwrap_err();
+        assert!(
+            first_error.to_string().contains("HTTP 500"),
+            "{first_error}"
+        );
+        let key = make()?.upload_resumable(&source, "test", 64, &session)?;
+        assert_eq!(
+            make()?.upload_resumable(&source, "test", 64, &session)?,
+            key
+        );
+        fs::write(source.join("intro"), b"modified source")?;
+        let changed = make()?
+            .upload_resumable(&source, "test", 64, &session)
+            .unwrap_err();
+        assert!(changed.to_string().contains("source modifié"), "{changed}");
+        Ok(())
+    })();
+    stop.store(true, Ordering::Release);
+    let (puts, gets) = server.join().expect("fixture")?;
+    outcome?;
+    assert_eq!(puts.last().map(String::as_str), Some(MANIFEST));
+    assert_eq!(puts.len(), 8);
+    assert_eq!(
+        puts.iter()
+            .filter(|name| *name == "block-000001.bin")
+            .count(),
+        1
+    );
+    assert_eq!(
+        puts.iter()
+            .filter(|name| *name == "block-000002.bin")
+            .count(),
+        2
+    );
+    assert_eq!(gets.len(), 14);
+    Ok(())
 }
