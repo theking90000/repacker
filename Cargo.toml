@@ -17,6 +17,7 @@ sha2 = "0.10"
 tempfile = "3"
 windows-sys = { version = "0.61", features = ["Win32_Globalization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_UI_Shell_Common", "Win32_UI_Input_KeyboardAndMouse"] }
 zstd = "0.13"
+aws-smithy-types = "1"
 aws-credential-types = "1"
 aws-sigv4 = { version = "1", default-features = false, features = ["sign-http", "http1"] }
 http = "1"

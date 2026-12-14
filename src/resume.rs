@@ -1,4 +1,5 @@
 use std::{
+    collections::VecDeque,
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
@@ -149,13 +150,16 @@ pub(crate) fn restore_with_progress(
         destination_path,
         manifest,
         manifest_sha256,
-        |index| {
-            let Some(id) = index else {
+        |missing, failure| {
+            if let Some(error) = failure {
+                return Err(error);
+            }
+            let Some(id) = missing.pop_front() else {
                 return Ok(RestoreStep::Publish);
             };
             let block = &manifest.blocks[id];
             let decoded = decode_block(load(id, block)?, id, block, &mut decoder)?;
-            Ok(RestoreStep::Read(Box::new(io::Cursor::new(decoded))))
+            Ok(RestoreStep::Read(id, Box::new(io::Cursor::new(decoded))))
         },
         |done, _| report(done),
         |_| {},
@@ -165,7 +169,7 @@ pub(crate) fn restore_with_progress(
 }
 
 pub(crate) enum RestoreStep {
-    Read(Box<dyn Read>),
+    Read(usize, Box<dyn Read>),
     Publish,
     Cancel,
 }
@@ -196,7 +200,7 @@ pub(crate) fn restore_streaming(
     destination_path: &Path,
     manifest: &Manifest,
     manifest_sha256: String,
-    mut step: impl FnMut(Option<usize>) -> io::Result<RestoreStep>,
+    mut step: impl FnMut(&mut VecDeque<usize>, Option<io::Error>) -> io::Result<RestoreStep>,
     mut report: impl FnMut(usize, usize),
     mut written: impl FnMut(u64),
     mut prepare: impl FnMut(RestorePreparation),
@@ -323,7 +327,8 @@ pub(crate) fn restore_streaming(
     });
     let recorded = (progress.metadata()?.len() / JOURNAL_RECORD as u64)
         .min(manifest.blocks.len() as u64) as usize;
-    let mut first_bad = recorded;
+    let mut missing = VecDeque::new();
+    let mut confirmed_bytes = 0;
     let mut cursor = 0;
     let mut expected = [0u8; JOURNAL_RECORD];
     if recorded != 0 {
@@ -335,9 +340,13 @@ pub(crate) fn restore_streaming(
     }
     for (id, block) in manifest.blocks.iter().take(recorded).enumerate() {
         progress.read_exact(&mut expected)?;
-        if read_back(work.path(), &manifest.files, block, &mut cursor)? != expected {
-            first_bad = id;
-            break;
+        // A delayed block may leave a zero-filled slot before a valid record.
+        if expected == [0; JOURNAL_RECORD]
+            || read_back(work.path(), &manifest.files, block, &mut cursor)? != expected
+        {
+            missing.push_back(id);
+        } else {
+            confirmed_bytes += block.length;
         }
         prepare(RestorePreparation::CheckResume {
             done: id + 1,
@@ -347,40 +356,33 @@ pub(crate) fn restore_streaming(
     }
     if recorded != 0 {
         prepare(RestorePreparation::CheckResume {
-            done: first_bad,
+            done: recorded,
             total: recorded,
             finished: true,
         });
     }
-    written(manifest.blocks.get(first_bad).map_or_else(
-        || {
-            manifest
-                .blocks
-                .last()
-                .map_or(0, |block| block.offset + block.length)
-        },
-        |block| block.offset,
-    ));
-    report(first_bad, manifest.blocks.len());
-    let position = first_bad as u64 * JOURNAL_RECORD as u64;
-    progress.set_len(position)?;
-    progress.seek(SeekFrom::Start(position))?;
+    missing.extend(recorded..manifest.blocks.len());
+    let mut done = manifest.blocks.len() - missing.len();
+    written(confirmed_bytes);
+    report(done, manifest.blocks.len());
+    progress.set_len(recorded as u64 * JOURNAL_RECORD as u64)?;
     progress.sync_all()?;
 
-    // The first file intersecting the replay point can be located by its end offset.
-    let mut cursor = manifest.blocks.get(first_bad).map_or(0, |block| {
-        manifest
-            .files
-            .partition_point(|file| file.offset + file.length <= block.offset)
-    });
     let mut buffer = [0; 64 * 1024];
-    let publish = 'restore: {
-        for (id, block) in manifest.blocks.iter().enumerate().skip(first_bad) {
-            let mut decoded = match step(Some(id))? {
-                RestoreStep::Read(reader) => reader,
-                RestoreStep::Cancel => break 'restore false,
-                RestoreStep::Publish => return Err(invalid("Publication prématurée")),
-            };
+    let mut failure = None;
+    let publish = loop {
+        let (id, mut decoded) = match step(&mut missing, failure.take())? {
+            RestoreStep::Read(id, reader) => (id, reader),
+            RestoreStep::Cancel => break false,
+            RestoreStep::Publish if done == manifest.blocks.len() => break true,
+            RestoreStep::Publish => return Err(invalid("Publication prématurée")),
+        };
+        let block = &manifest.blocks[id];
+        // Each attempt starts at the same file offsets, even across file boundaries.
+        let mut cursor = manifest
+            .files
+            .partition_point(|file| file.offset + file.length <= block.offset);
+        let attempt = (|| -> io::Result<()> {
             let mut hash = Sha256::new();
             let mut logical_offset = block.offset;
             visit_ranges(
@@ -401,7 +403,7 @@ pub(crate) fn restore_streaming(
                         output.write_all(bytes)?;
                         hash.update(bytes);
                         logical_offset += size as u64;
-                        written(logical_offset);
+                        written(confirmed_bytes + (logical_offset - block.offset));
                         length -= size;
                     }
                     output.sync_all()
@@ -412,15 +414,18 @@ pub(crate) fn restore_streaming(
                     "Longueur décodée invalide pour le bloc {id}"
                 )));
             }
+            progress.seek(SeekFrom::Start(id as u64 * JOURNAL_RECORD as u64))?;
             progress.write_all(&hash.finalize())?;
-            progress.sync_all()?;
-            report(id + 1, manifest.blocks.len());
+            progress.sync_all()
+        })();
+        if let Err(error) = attempt {
+            written(confirmed_bytes);
+            failure = Some(error);
+            continue;
         }
-        match step(None)? {
-            RestoreStep::Publish => true,
-            RestoreStep::Cancel => false,
-            RestoreStep::Read(_) => return Err(invalid("Bloc inattendu")),
-        }
+        confirmed_bytes += block.length;
+        done += 1;
+        report(done, manifest.blocks.len());
     };
     drop(work);
     drop(progress);

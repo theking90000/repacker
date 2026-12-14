@@ -2512,6 +2512,7 @@ dependencies = [
  "aws-config",
  "aws-credential-types",
  "aws-sigv4",
+ "aws-smithy-types",
  "base64 0.22.1",
  "eframe",
  "http",
