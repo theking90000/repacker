@@ -382,7 +382,7 @@ impl App {
         self.last_sample = None;
         self.copied_at = None;
         self.go(Page::Transfers);
-        let restore_control = (!export).then(|| Arc::new(RestoreControl::default()));
+        let restore_control = (!export).then(|| Arc::new(RestoreControl::interactive()));
         self.restore_control = restore_control.clone();
         self.confirm_restore_cancel = false;
         self.message = if export {
@@ -2093,6 +2093,47 @@ impl App {
             return;
         };
         ui.ctx().request_repaint_after(Duration::from_millis(250));
+        if state == RestoreState::Running
+            && let Some(info) = control.retry_info()
+        {
+            ui.horizontal_wrapped(|ui| {
+                let status = match info.deadline {
+                    None => tr!("Intervention nécessaire", "Action required").to_string(),
+                    Some(when) => {
+                        let seconds = when
+                            .saturating_duration_since(Instant::now())
+                            .as_secs_f32()
+                            .ceil() as u64;
+                        if info.attempt > 10 {
+                            trf!(
+                                "Reconnexion dans {seconds} s",
+                                "Reconnecting in {seconds} s"
+                            )
+                        } else {
+                            trf!("Nouvel essai dans {seconds} s", "Retry in {seconds} s")
+                        }
+                    }
+                };
+                ui.label(trf!(
+                    "Bloc {} · {} · {} (n° {})",
+                    "Block {} · {} · {} (#{})",
+                    info.block,
+                    info.reason,
+                    status,
+                    info.attempt
+                ));
+                if button(
+                    ui,
+                    Kind::Standard,
+                    None,
+                    tr!("Réessayer maintenant", "Retry now"),
+                )
+                .clicked()
+                {
+                    control.retry_now();
+                }
+            });
+        }
         ui.horizontal_wrapped(|ui| {
             match state {
                 RestoreState::Running => {

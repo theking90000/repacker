@@ -6,7 +6,7 @@ use std::{
     path::Path,
     sync::{Condvar, Mutex, mpsc},
     thread,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 pub use crate::resume::{RestoreOutcome, RestorePreparation};
@@ -1040,9 +1040,38 @@ pub enum RestoreState {
 pub struct RestoreControl {
     state: Mutex<RestoreState>,
     changed: Condvar,
+    interactive: bool,
+    retry: Mutex<Option<RetryInfo>>,
+    retry_now: std::sync::atomic::AtomicBool,
+}
+
+#[derive(Clone)]
+pub struct RetryInfo {
+    pub block: usize,
+    pub attempt: usize,
+    pub reason: String,
+    pub deadline: Option<Instant>,
 }
 
 impl RestoreControl {
+    pub fn interactive() -> Self {
+        Self {
+            interactive: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn retry_info(&self) -> Option<RetryInfo> {
+        self.retry.lock().unwrap().clone()
+    }
+
+    pub fn retry_now(&self) {
+        let _guard = self.state.lock().unwrap();
+        self.retry_now
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.changed.notify_one();
+    }
+
     pub fn state(&self) -> RestoreState {
         *self.state.lock().unwrap()
     }
@@ -1051,6 +1080,7 @@ impl RestoreControl {
         let mut state = self.state.lock().unwrap();
         if *state == RestoreState::Running {
             *state = RestoreState::Pausing;
+            self.changed.notify_one();
         }
     }
 
@@ -1126,60 +1156,184 @@ fn restore_http(
 
     thread::scope(|scope| {
         let mut pending = VecDeque::new();
-        let mut current = None::<thread::ScopedJoinHandle<'_, io::Result<()>>>;
+        let mut current = None::<(usize, usize, thread::ScopedJoinHandle<'_, io::Result<()>>)>;
+        let mut waiting = Vec::<RetryInfo>::new();
         crate::resume::restore_streaming(
             destination,
             &manifest,
             hash,
-            |index| {
-                if let Some(worker) = current.take() {
+            |missing, failure| {
+                if let Some((id, attempt, worker)) = current.take() {
                     join_worker(worker)?;
+                    if let Some(error) = failure {
+                        waiting.push(schedule_retry(control, id, attempt + 1, error)?);
+                    }
                 }
                 let mut state = control.state.lock().unwrap();
-                if pending.is_empty() {
-                    if *state == RestoreState::Pausing {
-                        *state = RestoreState::Paused;
+                loop {
+                    if pending.is_empty() {
+                        if *state == RestoreState::Pausing {
+                            *state = RestoreState::Paused;
+                        }
+                        if *state == RestoreState::Paused {
+                            state = control.changed.wait(state).unwrap();
+                            continue;
+                        }
+                        if *state == RestoreState::Cancelling {
+                            return Ok(RestoreStep::Cancel);
+                        }
+                        if missing.is_empty() && waiting.is_empty() {
+                            *state = RestoreState::Publishing;
+                            return Ok(RestoreStep::Publish);
+                        }
                     }
-                    while *state == RestoreState::Paused {
-                        state = control.changed.wait(state).unwrap();
+                    if control
+                        .retry_now
+                        .swap(false, std::sync::atomic::Ordering::Relaxed)
+                    {
+                        for retry in &mut waiting {
+                            retry.deadline = Some(Instant::now());
+                        }
                     }
-                    if *state == RestoreState::Cancelling {
-                        return Ok(RestoreStep::Cancel);
+                    // Bound both the live streams and the backlog during an outage.
+                    while *state == RestoreState::Running && pending.len() < CONCURRENCY {
+                        let (id, attempt) = if let Some(pos) = waiting
+                            .iter()
+                            .position(|r| r.deadline.is_some_and(|t| t <= Instant::now()))
+                        {
+                            let retry = waiting.remove(pos);
+                            (retry.block, retry.attempt)
+                        } else if waiting.len() < CONCURRENCY
+                            && waiting.iter().all(|r| r.deadline.is_some())
+                        {
+                            let Some(id) = missing.pop_front() else { break };
+                            (id, 0)
+                        } else {
+                            break;
+                        };
+                        let block = &manifest.blocks[id];
+                        let (send, receive) = mpsc::sync_channel(2);
+                        let client = &client;
+                        let url = &url;
+                        let worker = thread::Builder::new().spawn_scoped(scope, move || {
+                            let mut policy = RetryPolicy::Limited;
+                            let result = stream_block(client, url, id, block, &send, &mut policy)
+                                .map_err(|error| io::Error::other(BlockFailure { policy, error }));
+                            let _ = send.send(result.map(|()| Vec::new()));
+                            Ok(())
+                        })?;
+                        pending.push_back((id, attempt, receive, worker));
                     }
-                }
-                let Some(index) = index else {
-                    *state = RestoreState::Publishing;
-                    return Ok(RestoreStep::Publish);
-                };
-                while *state == RestoreState::Running && pending.len() < CONCURRENCY {
-                    let id = index + pending.len();
-                    let Some(block) = manifest.blocks.get(id) else {
-                        break;
+                    let next = waiting.iter().min_by_key(|r| r.deadline);
+                    *control.retry.lock().unwrap() = next.cloned();
+                    if let Some((id, attempt, receive, worker)) = pending.pop_front() {
+                        current = Some((id, attempt, worker));
+                        return Ok(RestoreStep::Read(
+                            id,
+                            Box::new(BlockPipe {
+                                receive,
+                                chunk: io::Cursor::new(Vec::new()),
+                            }),
+                        ));
+                    }
+                    state = if let Some(deadline) = waiting.iter().filter_map(|r| r.deadline).min()
+                    {
+                        control
+                            .changed
+                            .wait_timeout(state, deadline.saturating_duration_since(Instant::now()))
+                            .unwrap()
+                            .0
+                    } else {
+                        control.changed.wait(state).unwrap()
                     };
-                    let (send, receive) = mpsc::sync_channel(2);
-                    let client = &client;
-                    let url = &url;
-                    let worker = thread::Builder::new().spawn_scoped(scope, move || {
-                        let result = stream_block(client, url, id, block, &send).map_err(|error| {
-                            io::Error::new(error.kind(), format!("Bloc {id} : {error}"))
-                        });
-                        let _ = send.send(result.map(|()| Vec::new()));
-                        Ok(())
-                    })?;
-                    pending.push_back((receive, worker));
                 }
-                let (receive, worker) =
-                    pending.pop_front().ok_or_else(|| invalid("Bloc absent"))?;
-                current = Some(worker);
-                Ok(RestoreStep::Read(Box::new(BlockPipe {
-                    receive,
-                    chunk: io::Cursor::new(Vec::new()),
-                })))
             },
             report,
             written,
             preparation,
         )
+    })
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RetryPolicy {
+    Transient(Duration),
+    Limited,
+    Manual,
+}
+
+#[derive(Debug)]
+struct BlockFailure {
+    policy: RetryPolicy,
+    error: io::Error,
+}
+
+impl std::fmt::Display for BlockFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl std::error::Error for BlockFailure {}
+
+fn retry_after(value: &str) -> Option<Duration> {
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let date =
+        aws_smithy_types::DateTime::from_str(value, aws_smithy_types::date_time::Format::HttpDate)
+            .ok()?;
+    SystemTime::try_from(date)
+        .ok()?
+        .duration_since(SystemTime::now())
+        .ok()
+}
+
+fn retry_delay(attempt: usize) -> Duration {
+    Duration::from_secs(match attempt {
+        1 => 1,
+        2 => 2,
+        3 => 4,
+        4 => 8,
+        5 => 15,
+        6..=10 => 30,
+        _ => 60,
+    })
+}
+
+fn schedule_retry(
+    control: &RestoreControl,
+    block: usize,
+    attempt: usize,
+    error: io::Error,
+) -> io::Result<RetryInfo> {
+    let policy = match error
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<BlockFailure>())
+    {
+        Some(failure) => failure.policy,
+        None if error.kind() == io::ErrorKind::StorageFull => RetryPolicy::Manual,
+        None => return Err(error),
+    };
+    let delay = match policy {
+        RetryPolicy::Transient(minimum) if control.interactive || attempt <= 10 => {
+            Some(retry_delay(attempt).max(minimum))
+        }
+        RetryPolicy::Limited if attempt <= 3 => Some(retry_delay(attempt)),
+        _ => None,
+    };
+    let deadline = delay.and_then(|d| Instant::now().checked_add(d));
+    if deadline.is_none() && !control.interactive {
+        return Err(io::Error::new(
+            error.kind(),
+            format!("Bloc {block} : {error}"),
+        ));
+    }
+    Ok(RetryInfo {
+        block,
+        attempt,
+        reason: error.to_string(),
+        deadline,
     })
 }
 
@@ -1209,12 +1363,19 @@ impl Read for BlockPipe {
 
 struct StoredBlock {
     body: io::Take<Response>,
+    interrupted: bool,
     hash: Sha256,
 }
 
 impl Read for StoredBlock {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        let count = self.body.read(out)?;
+        let count = self
+            .body
+            .read(out)
+            .inspect_err(|_| self.interrupted = true)?;
+        if count == 0 && self.body.limit() != 0 && !out.is_empty() {
+            self.interrupted = true;
+        }
         self.hash.update(&out[..count]);
         Ok(count)
     }
@@ -1226,11 +1387,35 @@ fn stream_block(
     id: usize,
     block: &format::Block,
     send: &mpsc::SyncSender<io::Result<Vec<u8>>>,
+    policy: &mut RetryPolicy,
 ) -> io::Result<()> {
     let url = manifest
         .join(&format::object_name(id))
         .map_err(|_| invalid("URL de bloc invalide"))?;
-    let response = get(client, url)?;
+    *policy = RetryPolicy::Transient(Duration::ZERO);
+    let response = client
+        .get(url)
+        .header(ACCEPT_ENCODING, "identity")
+        .send()
+        .map_err(|_| io::Error::other("HTTP GET"))?;
+    let status = response.status();
+    if status != StatusCode::OK {
+        *policy = match status.as_u16() {
+            408 | 429 | 500 | 502..=504 => RetryPolicy::Transient(
+                response
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(retry_after)
+                    .unwrap_or_default(),
+            ),
+            404 => RetryPolicy::Limited,
+            _ => RetryPolicy::Manual,
+        };
+        return Err(io::Error::other(format!("HTTP {}", status.as_u16())));
+    }
+    *policy = RetryPolicy::Limited;
+    check_full_response(&response)?;
     if response
         .content_length()
         .is_some_and(|len| len != block.stored_length)
@@ -1239,15 +1424,35 @@ fn stream_block(
     }
     let mut stored = StoredBlock {
         body: response.take(block.stored_length),
+        interrupted: false,
         hash: Sha256::new(),
     };
+    let result = decode_stream(&mut stored, block, send);
+    if stored.interrupted {
+        *policy = RetryPolicy::Transient(Duration::ZERO);
+    }
+    result?;
+    if stored.body.limit() != 0 || stored.body.into_inner().read(&mut [0])? != 0 {
+        return Err(invalid("Longueur stockée invalide"));
+    }
+    if format!("{:x}", stored.hash.finalize()) != block.sha256 {
+        return Err(invalid("SHA-256 du bloc invalide"));
+    }
+    Ok(())
+}
+
+fn decode_stream(
+    stored: &mut StoredBlock,
+    block: &format::Block,
+    send: &mpsc::SyncSender<io::Result<Vec<u8>>>,
+) -> io::Result<()> {
     if block.codec == format::Codec::Zstd {
         let mut magic = [0; 4];
         stored.read_exact(&mut magic)?;
         if magic != [0x28, 0xb5, 0x2f, 0xfd] {
             return Err(invalid("Trame zstd invalide"));
         }
-        let input = io::Cursor::new(magic).chain(&mut stored);
+        let input = io::Cursor::new(magic).chain(&mut *stored);
         let mut decoder = zstd::stream::read::Decoder::new(input)?.single_frame();
         decoder.window_log_max(crate::MAX_WINDOW_LOG)?;
         send_decoded(&mut decoder, send)?;
@@ -1255,13 +1460,7 @@ fn stream_block(
             return Err(invalid("Données après la trame zstd"));
         }
     } else {
-        send_decoded(&mut stored, send)?;
-    }
-    if stored.body.limit() != 0 || stored.body.into_inner().read(&mut [0])? != 0 {
-        return Err(invalid("Longueur stockée invalide"));
-    }
-    if format!("{:x}", stored.hash.finalize()) != block.sha256 {
-        return Err(invalid("SHA-256 du bloc invalide"));
+        send_decoded(stored, send)?;
     }
     Ok(())
 }

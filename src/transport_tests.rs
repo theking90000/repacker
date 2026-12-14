@@ -34,7 +34,7 @@ fn signed_put_and_anonymous_get_fixture() -> io::Result<()> {
     let server = thread::spawn(move || -> io::Result<()> {
         // HEAD collision checks come on top and are not counted.
         let mut counted = 0;
-        while counted < 7 + 7 + 7 + 1 + 1 + 2 {
+        while counted < 7 + 7 + 7 + 3 + 1 + 1 + 2 {
             let (mut stream, _) = listener.accept()?;
             stream.set_nonblocking(false)?;
             stream.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -514,5 +514,263 @@ fn resumed_upload_skips_confirmed_blocks_and_heads_only_ambiguous_ones() -> io::
     );
     // Confirmed blocks keep the original bytes and descriptors.
     assert_eq!(state.objects.len(), 5);
+    Ok(())
+}
+
+#[test]
+fn retry_timing_and_limits() {
+    assert_eq!(
+        (1..=11)
+            .map(|n| retry_delay(n).as_secs())
+            .collect::<Vec<_>>(),
+        [1, 2, 4, 8, 15, 30, 30, 30, 30, 30, 60]
+    );
+    assert_eq!(retry_after("123"), Some(Duration::from_secs(123)));
+    assert!(retry_after("Sun, 06 Nov 2095 08:49:37 GMT").is_some());
+    assert_eq!(retry_after("invalid"), None);
+    let error = |policy| {
+        io::Error::other(BlockFailure {
+            policy,
+            error: io::Error::other("test"),
+        })
+    };
+    let control = RestoreControl::interactive();
+    assert!(
+        schedule_retry(&control, 0, 4, error(RetryPolicy::Limited))
+            .unwrap()
+            .deadline
+            .is_none()
+    );
+    assert!(
+        schedule_retry(
+            &control,
+            0,
+            11,
+            error(RetryPolicy::Transient(Duration::ZERO))
+        )
+        .unwrap()
+        .deadline
+        .is_some()
+    );
+    assert!(
+        schedule_retry(&control, 0, 1, io::Error::from(io::ErrorKind::StorageFull))
+            .unwrap()
+            .deadline
+            .is_none()
+    );
+    assert!(
+        schedule_retry(
+            &control,
+            0,
+            1,
+            io::Error::from(io::ErrorKind::PermissionDenied)
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn retries_failed_blocks_and_keeps_other_downloads_moving() -> io::Result<()> {
+    let root = workspace()?;
+    let (source, bytes) = source(root.path())?;
+    let store = root.path().join("store");
+    crate::pack_local(&source, &store, 64)?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}/{MANIFEST}", listener.local_addr()?);
+    let server = thread::spawn(move || -> io::Result<Vec<String>> {
+        let mut requests = Vec::new();
+        // One manifest, six blocks and three retries.
+        for _ in 0..10 {
+            let (mut socket, _) = listener.accept()?;
+            let mut reader = BufReader::new(&mut socket);
+            let mut first = String::new();
+            reader.read_line(&mut first)?;
+            let name = first
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .trim_start_matches('/')
+                .to_owned();
+            for header in reader.lines() {
+                if header?.is_empty() {
+                    break;
+                }
+            }
+            let mut body = fs::read(store.join(&name))?;
+            let mut length = body.len();
+            let mut status = "200 OK";
+            if !requests.contains(&name) {
+                if name == format::object_name(0) {
+                    // This block spans two files. Fail after sending part of the frame.
+                    body.truncate(length / 2);
+                } else if name == format::object_name(1) {
+                    status = "500 Internal Server Error";
+                    body.clear();
+                    length = 0;
+                } else if name == format::object_name(2) {
+                    let pos = body.iter().rposition(|b| *b == 73).unwrap();
+                    body[pos] ^= 1;
+                }
+            }
+            requests.push(name);
+            write!(
+                socket,
+                "HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
+            )?;
+            socket.write_all(&body)?;
+        }
+        Ok(requests)
+    });
+    let dest = root.path().join("restored");
+    let mut progress = Vec::new();
+    let mut confirmed = Vec::new();
+    let outcome = restore_http(
+        client(true)?,
+        secure_url(&url, true)?,
+        &dest,
+        &RestoreControl::default(),
+        |n, _| confirmed.push(n),
+        |n| progress.push(n),
+        |_| {},
+    )?;
+    assert!(outcome.published);
+    assert_eq!(confirmed, [0, 1, 2, 3, 4, 5, 6]);
+    assert_eq!(progress.last(), Some(&346));
+    assert!(progress.iter().all(|n| *n <= 346));
+    assert_eq!(fs::read(dest.join("intro"))?, b"abc");
+    assert_eq!(fs::read(dest.join("nested/data"))?, bytes);
+    let requests = server.join().unwrap()?;
+    for id in 0..6 {
+        let positions = requests
+            .iter()
+            .enumerate()
+            .filter(|(_, name)| **name == format::object_name(id))
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>();
+        assert_eq!(positions.len(), if id < 3 { 2 } else { 1 });
+        if id < 3 {
+            assert!(positions[1] > 6);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn retry_wait_supports_pause_resume_retry_now_and_cancel() -> io::Result<()> {
+    let root = workspace()?;
+    let (source, _) = source(root.path())?;
+    let store = root.path().join("store");
+    crate::pack_local(&source, &store, 1024)?;
+    let manifest = fs::read(store.join(MANIFEST))?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}/{MANIFEST}", listener.local_addr()?);
+    let server = thread::spawn(move || -> io::Result<()> {
+        for status in ["200 OK", "503 Service Unavailable", "403 Forbidden"] {
+            let (mut socket, _) = listener.accept()?;
+            for header in BufReader::new(&mut socket).lines() {
+                if header?.is_empty() {
+                    break;
+                }
+            }
+            let body = if status == "200 OK" {
+                manifest.as_slice()
+            } else {
+                &[]
+            };
+            write!(
+                socket,
+                "HTTP/1.1 {status}\r\nRetry-After: 120\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )?;
+            socket.write_all(body)?;
+        }
+        Ok(())
+    });
+    let control = RestoreControl::interactive();
+    let dest = root.path().join("restored");
+    thread::scope(|scope| -> io::Result<()> {
+        let worker = scope.spawn(|| {
+            restore_http(
+                client(true)?,
+                secure_url(&url, true)?,
+                &dest,
+                &control,
+                |_, _| {},
+                |_| {},
+                |_| {},
+            )
+        });
+        let wait_for = |condition: &dyn Fn() -> bool| {
+            let until = Instant::now() + Duration::from_secs(5);
+            while !condition() {
+                if Instant::now() >= until {
+                    control.cancel();
+                    panic!("timed out waiting for restore state");
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        wait_for(&|| {
+            control.retry_info().is_some_and(|r| {
+                r.deadline
+                    .is_some_and(|d| d > Instant::now() + Duration::from_secs(100))
+            })
+        });
+        control.pause();
+        wait_for(&|| control.state() == RestoreState::Paused);
+        control.resume();
+        control.retry_now();
+        wait_for(&|| {
+            control
+                .retry_info()
+                .is_some_and(|r| r.deadline.is_none() && r.reason.contains("403"))
+        });
+        control.cancel();
+        assert!(!worker.join().unwrap()?.published);
+        Ok(())
+    })?;
+    assert!(!dest.exists());
+    server.join().unwrap()
+}
+
+#[test]
+fn resume_skips_verified_blocks_after_a_gap() -> io::Result<()> {
+    use crate::resume::{RestoreStep, restore_streaming};
+    let root = workspace()?;
+    let (source, bytes) = source(root.path())?;
+    let store = root.path().join("store");
+    let dest = root.path().join("restored");
+    crate::pack_local(&source, &store, 64)?;
+    let raw = fs::read(store.join(MANIFEST))?;
+    let manifest = parse_index(raw.as_slice())?;
+    let hash = crate::digest(&raw);
+    let mut first = true;
+    let interrupted = restore_streaming(
+        &dest,
+        &manifest,
+        hash.clone(),
+        |missing, _| {
+            if !first {
+                return Err(io::Error::other("stop"));
+            }
+            first = false;
+            let id = missing.remove(1).unwrap();
+            Ok(RestoreStep::Read(
+                id,
+                Box::new(io::Cursor::new(vec![73u8; 64])),
+            ))
+        },
+        |_, _| {},
+        |_| {},
+        |_| {},
+    );
+    assert!(interrupted.is_err());
+    let mut requested = Vec::new();
+    crate::resume::restore(&dest, &manifest, hash, |id, _| {
+        requested.push(id);
+        fs::read(store.join(format::object_name(id)))
+    })?;
+    assert_eq!(requested, [0, 2, 3, 4, 5]);
+    assert_eq!(fs::read(dest.join("nested/data"))?, bytes);
     Ok(())
 }
